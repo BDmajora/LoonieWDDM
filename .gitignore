@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.iso
+*.qcow2
+*.vhd
+*.vhdx
+*.fd

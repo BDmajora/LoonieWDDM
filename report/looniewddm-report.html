@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>LoonieWDDM: Bringing an Open Graphics Kernel to the Behaviour of Windows 11 with an Emulated Card</title>
+<style>
+@page { size: A4; margin: 17mm 16mm 18mm 16mm; }
+* { box-sizing: border-box; }
+body { font: 9.4pt/1.33 "Liberation Serif", "Times New Roman", serif; color: #000; margin: 0; hyphens: auto; }
+.bar { display: flex; justify-content: space-between; border-top: 1.6pt solid #000; border-bottom: .5pt solid #000; padding: 3pt 0; font-size: 8.2pt; }
+h1 { font-size: 18.5pt; line-height: 1.16; text-align: center; margin: 17pt 24pt 8pt; hyphens: none; }
+.auth { text-align: center; font-size: 11pt; margin: 0; } .aff { text-align: center; font-style: italic; font-size: 9pt; margin: 2pt 0 12pt; }
+.abs { margin: 0 26pt 4pt; font-size: 9pt; text-align: justify; } .abs p { margin: 0 0 4pt; }
+.rule { border-bottom: .5pt solid #000; margin: 8pt 0 10pt; }
+.cols { column-count: 2; column-gap: 7mm; text-align: justify; }
+h2 { font-size: 10.6pt; margin: 10pt 0 3pt; text-align: left; break-after: avoid; hyphens: none; }
+h3 { font-size: 9.4pt; font-style: italic; margin: 7pt 0 2pt; text-align: left; break-after: avoid; hyphens: none; }
+.cols > h2:first-child { margin-top: 0; }
+p { margin: 0 0 4.5pt; orphans: 2; widows: 2; }
+table { border-collapse: collapse; width: 100%; font-size: 8.1pt; line-height: 1.22; border-top: 1pt solid #000; border-bottom: 1pt solid #000; text-align: left; hyphens: none; }
+th { border-bottom: .5pt solid #000; font-weight: bold; } th, td { padding: 1.8pt 4pt 1.8pt 0; vertical-align: top; } .n { text-align: right; padding-right: 0; padding-left: 5pt; white-space: nowrap; }
+tr.sum td { border-top: .5pt solid #000; }
+figure { margin: 7pt 0 9pt; break-inside: avoid; } figcaption { font-size: 8.3pt; line-height: 1.25; margin: 0 0 3pt; text-align: left; } figure.pic figcaption { margin: 4pt 0 0; }
+svg { width: 100%; height: auto; display: block; } svg text { font-family: "Liberation Sans", Arial, sans-serif; }
+ol.ref { padding: 0; margin: 0; list-style: none; font-size: 8.1pt; line-height: 1.24; text-align: left; hyphens: none; } ol.ref li { padding-left: 16pt; text-indent: -16pt; margin-bottom: 2.4pt; overflow-wrap: anywhere; }
+code { font-family: "Liberation Mono", monospace; font-size: .86em; hyphens: none; overflow-wrap: anywhere; }
+.keep { break-inside: avoid; }
+ul { margin: 0 0 5pt; padding-left: 12pt; } li { margin-bottom: 1.5pt; }
+</style></head><body>
+<div class="bar"><span><b>LoonieWDDM Technical Report</b> No. 1</span><span>28 December 2026</span><span>Not peer reviewed</span></div>
+<h1>LoonieWDDM: Bringing an Open Graphics Kernel to the Behaviour of Windows 11 with an Emulated Card</h1>
+<p class="auth">The LoonieWDDM contributors</p><p class="aff">Based on LiberNT and other open source projects credited in the text</p>
+<div class="abs"><p><b>Abstract.</b> Graphics drivers for Windows rely on behaviour of the operating system that its documentation leaves open. We describe the reworking of the graphics kernel of LiberNT, a free NT operating system, toward the behaviour of Windows 11. The main tool is an emulated graphics card whose driver records every call it receives. The same driver and the same test programs run on both systems, so that differences appear as failed checks. Drivers of the Windows Display Driver Model (WDDM) up to version 3.2 start, and hardware scheduling, hardware flip queues, HDR, overlay planes and clones with different refresh rates work with the emulated card. The final build passed all 37 tests of the emulated card. Several features of recent WDDM versions are missing, and no part of this work has been shown to work on a real card.</p>
+<p><b>Keywords:</b> WDDM, graphics kernel, device emulation, operating system compatibility, differential testing</p></div>
+<div class="rule"></div>
+<div class="cols">
+<h2>1. Introduction</h2>
+<p>Since Windows Vista, a graphics driver has two parts: one translates drawing commands inside the program, and one controls the card inside the kernel. The graphics kernel of Windows, <code>dxgkrnl</code>, sits between them. It sets display modes, shares the card between programs, moves memory and decides when pictures appear. Microsoft documents the calls between these parts [1], but not always their order, their timing, or what follows from an error.</p>
+<p>LiberNT [2] already had a graphics kernel that ran a desktop. An earlier report [3] described the DirectX side of this work and ended with games that failed on a real card although the tests of their interfaces passed. This report covers the layer below. It contributes:</p>
+<ul><li>an emulated card with a recording driver that runs unchanged on Windows 11 and LiberNT;</li><li>measured rules of the Windows 11 graphics kernel, written down with the test that shows each one;</li><li>a graphics kernel changed to follow these rules, with its gaps listed.</li></ul>
+<p>Most of the graphics kernel was written by LiberNT’s contributors. This work added or replaced about 11,800 lines in its existing files and wrote about 1,200 in new ones; the component now has 163,609 lines. It is a rework, not a new implementation.</p>
+<h2>2. Background</h2>
+<p>Programs reach the graphics kernel through <code>win32k</code>, the kernel part of the window system (Figure 1). A card’s driver states which WDDM version it supports. The version decides which calls it receives: a driver of version 2.2 gets its display modes through another call than one of version 2.0, and from version 2.7 on the card itself may schedule work.</p>
+<p>Wine and DXVK bring Windows graphics to other systems by translating them for the host’s drivers. LiberNT runs the vendors’ own Windows drivers, so the behaviour seen by the driver matters as much as that seen by the program.</p>
+<figure class="pic"><svg viewBox="0 0 340 250" role="img" aria-label="Path of a picture from a program to the monitor"><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z"/></marker></defs><rect x="2" y="4" width="100" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="52.0" y="16.0" font-size="8.2" text-anchor="middle">Games, programs</text><text x="52.0" y="26.0" font-size="7" text-anchor="middle">Direct3D, DXGI</text><rect x="120" y="4" width="100" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="170.0" y="16.0" font-size="8.2" text-anchor="middle">Compositor</text><text x="170.0" y="26.0" font-size="7" text-anchor="middle">dwm.exe</text><rect x="238" y="4" width="100" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="288.0" y="21.0" font-size="8.2" text-anchor="middle">GDI programs</text><rect x="2" y="60" width="336" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="170.0" y="72.0" font-size="8.2" text-anchor="middle">win32k</text><text x="170.0" y="82.0" font-size="7" text-anchor="middle">system calls, desktop, monitor layout</text><rect x="2" y="116" width="200" height="30" fill="#e8e8e8" stroke="#000" stroke-width=".8"/><text x="102.0" y="129.0" font-size="8.2" text-anchor="middle">dxgkrnl</text><text x="102.0" y="139.0" font-size="7" text-anchor="middle">modes, presents, memory, fences</text><rect x="238" y="116" width="100" height="30" fill="#e8e8e8" stroke="#000" stroke-width=".8"/><text x="288.0" y="129.0" font-size="8.2" text-anchor="middle">dxgmms2</text><text x="288.0" y="139.0" font-size="7" text-anchor="middle">order of work, eviction</text><rect x="2" y="174" width="200" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="102.0" y="191.0" font-size="8.2" text-anchor="middle">Kernel driver of the card</text><rect x="2" y="220" width="200" height="26" fill="#fff" stroke="#000" stroke-width=".8"/><text x="102.0" y="236.0" font-size="8.2" text-anchor="middle">Card and monitors</text><path d="M52 32V59" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M170 32V59" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M288 32V59" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M102 88V115" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M203 131H237" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)" marker-start="url(#a)"/><path d="M102 146V173" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M102 202V219" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/></svg><figcaption><b>Figure 1.</b> Path of a picture. The shaded modules are the graphics kernel, the main subject of this work.</figcaption></figure>
+<h2>3. Method</h2>
+<h3>3.1 The emulated card</h3>
+<p>The card is a separate program that QEMU attaches as a PCI device (Figure 2). It has two outputs, engines, memory, page tables and a flip queue. On request it delays or drops flips, loses interrupts, faults or hangs. It computes a checksum of the picture on each output, which shows what a monitor would display rather than what the software believes.</p>
+<p>The kernel driver stores each call with its arguments, interrupt level and result. A test performs an action, reads the record and compares it with the expected calls. Registry values select the WDDM version and the features the driver offers.</p>
+<figure class="pic"><svg viewBox="0 0 340 196" role="img" aria-label="The emulated card and its parts on the host and in the guest"><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z"/></marker></defs><rect x="2" y="4" width="120" height="188" fill="none" stroke="#000" stroke-width=".5" stroke-dasharray="3 2"/><rect x="150" y="4" width="188" height="188" fill="none" stroke="#000" stroke-width=".5" stroke-dasharray="3 2"/><text x="8" y="16" font-size="7.4" font-style="italic">Host</text><text x="156" y="16" font-size="7.4" font-style="italic">Guest: Windows 11 or LiberNT</text><rect x="10" y="74" width="104" height="44" fill="#e8e8e8" stroke="#000" stroke-width=".8"/><text x="62.0" y="94.0" font-size="8.2" text-anchor="middle">Emulated card</text><text x="62.0" y="104.0" font-size="7" text-anchor="middle">outputs, engines, memory</text><rect x="10" y="146" width="104" height="30" fill="#fff" stroke="#000" stroke-width=".8"/><text x="62.0" y="164.0" font-size="8.2" text-anchor="middle">Trace file</text><rect x="172" y="26" width="146" height="28" fill="#fff" stroke="#000" stroke-width=".8"/><text x="245.0" y="43.0" font-size="8.2" text-anchor="middle">Test program</text><rect x="172" y="74" width="146" height="44" fill="#fff" stroke="#000" stroke-width=".8"/><text x="245.0" y="94.0" font-size="8.2" text-anchor="middle">Graphics kernel</text><text x="245.0" y="104.0" font-size="7" text-anchor="middle">under test</text><rect x="172" y="146" width="146" height="30" fill="#e8e8e8" stroke="#000" stroke-width=".8"/><text x="245.0" y="164.0" font-size="8.2" text-anchor="middle">Recording driver</text><path d="M245 54V73" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M245 118V145" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)" marker-start="url(#a)"/><path d="M171 161C140 161 150 96 115 96" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)" marker-start="url(#a)"/><path d="M62 118V145" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M319 161H331V40H319" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/></svg><figcaption><b>Figure 2.</b> The test arrangement. The same shaded parts and the same test program run with both systems. The driver hands its record of calls to the test program.</figcaption></figure>
+<h3>3.2 Differential testing</h3>
+<p>Each question starts as a test on Windows 11. A check that fails there is a wrong expectation. The test then has to fail on LiberNT, the code is changed, and a second run confirms the change. Windows runs in a throwaway copy of a reference image, and is observed from outside only: results, calls to the driver, and its own event log. No leaked source was used.</p>
+<h3>3.3 Forced interleavings</h3>
+<p>Races rarely repeat in a running system. For these, 129 host tests compile the real kernel functions into Linux programs and force one order of events each. All of them passed on 28 December 2026.</p>
+<h2>4. Results</h2>
+<h3>4.1 Emulated card</h3>
+<p>Table 1 lists selected tests. The number of checks differs between systems because a test checks every call it finds in the record, and the number of calls varies with speed.</p>
+<figure><figcaption><b>Table 1.</b> Selected tests with the emulated card, as checks / failures. “Before” is LiberNT without the change for that test.</figcaption>
+<table><tr><th>Test</th><th class="n">Windows 11</th><th class="n">Before</th><th class="n">After</th></tr>
+<tr><td>Fault</td><td class="n">52 / 0</td><td class="n">69 / 1</td><td class="n">48 / 0</td></tr>
+<tr><td>Power of monitors</td><td class="n">0 failures</td><td class="n">time-out</td><td class="n">4,470 / 0</td></tr>
+<tr><td>Clone, 144 and 60 Hz</td><td class="n">43,041 / 0</td><td class="n">time-out</td><td class="n">54,191 / 0</td></tr>
+<tr><td>Tearing flips</td><td class="n">29,550 / 0</td><td class="n">39,682 / 6</td><td class="n">343,701 / 0</td></tr>
+<tr><td>HDR of monitors</td><td class="n">66,488 / 0</td><td class="n">113 lines fail</td><td class="n">1,887,088 / 0</td></tr>
+<tr><td>HDR in games</td><td class="n">16,523 / 0</td><td class="n">485 lines fail</td><td class="n">14,349 / 0</td></tr>
+<tr><td>Hardware flip queue</td><td class="n">683 / 0</td><td class="n">no start</td><td class="n">1,813 / 0</td></tr>
+<tr><td>Hung hardware queue</td><td class="n">113 / 0</td><td class="n">115 / 11</td><td class="n">113 / 0</td></tr>
+<tr><td>Page fault</td><td class="n">337 / 0</td><td class="n">341 / 13</td><td class="n">337 / 0</td></tr>
+<tr><td>Feature answers, 3.2</td><td class="n">4,852 / 0</td><td class="n">not run</td><td class="n">4,850 / 0</td></tr></table></figure>
+<h3>4.2 One picture on two monitors</h3>
+<p>People who record games often clone a fast monitor to a capture card. On Windows 11 each monitor keeps its own rate, and the game follows the faster one (Figure 3). LiberNT now does the same in the emulated setting, and the slower monitor shows the newest finished picture at each of its own refreshes.</p>
+<figure class="pic"><svg viewBox="0 0 340 118" role="img" aria-label="A 144 Hz monitor and a 60 Hz capture card showing the same source"><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z"/></marker></defs><rect x="2" y="44" width="92" height="30" fill="#fff" stroke="#000" stroke-width=".8"/><text x="48.0" y="57.0" font-size="8.2" text-anchor="middle">One source</text><text x="48.0" y="67.0" font-size="7" text-anchor="middle">1920 × 1080</text><rect x="150" y="6" width="92" height="30" fill="#fff" stroke="#000" stroke-width=".8"/><text x="196.0" y="19.0" font-size="8.2" text-anchor="middle">Monitor</text><text x="196.0" y="29.0" font-size="7" text-anchor="middle">144 Hz</text><rect x="150" y="82" width="92" height="30" fill="#fff" stroke="#000" stroke-width=".8"/><text x="196.0" y="95.0" font-size="8.2" text-anchor="middle">Capture card</text><text x="196.0" y="105.0" font-size="7" text-anchor="middle">60 Hz</text><rect x="270" y="6" width="68" height="30" fill="#fff" stroke="#000" stroke-width=".8"/><text x="304.0" y="19.0" font-size="8.2" text-anchor="middle">Game</text><text x="304.0" y="29.0" font-size="7" text-anchor="middle">144 Hz</text><path d="M94 52L149 24" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M94 66L149 96" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><path d="M242 21H269" stroke="#000" stroke-width=".8" fill="none" marker-end="url(#a)"/><text x="250" y="101" font-size="7.4" font-style="italic">newest picture</text></svg><figcaption><b>Figure 3.</b> A clone with two refresh rates. The faster monitor sets the pace of the game.</figcaption></figure>
+<h3>4.3 Full screen in recent versions</h3>
+<p>With a driver of version 2.4 or later, Windows 11 keeps the compositor in charge of a monitor even when a game asks for exclusive full screen. LiberNT follows the HDR part of this rule, but still gives the monitor to the game while HDR is off, because the picture then arrives sooner. This is a deliberate difference.</p>
+<h3>4.4 Other programs</h3>
+<p>Table 2 gives the results of ordinary test programs on the final build with the standard display. Nine of the 273 DirectX and compositor programs fail. One of them concerns the graphics kernel: LiberNT lets a program share a monitor that the compositor uses, which Windows refuses. Six of them, this one not included, fail checks on Windows too.</p>
+<figure><figcaption><b>Table 2.</b> Other tests on the final build, 28 December 2026.</figcaption>
+<table><tr><th>Test set</th><th>Unit</th><th class="n">Run</th><th class="n">Failed</th></tr>
+<tr><td>Host tests of the graphics kernel</td><td>programs</td><td class="n">129</td><td class="n">0</td></tr>
+<tr><td>Host tests of this repository</td><td>programs</td><td class="n">23</td><td class="n">0</td></tr>
+<tr><td>Kernel-mode tests, graphics</td><td>programs</td><td class="n">61</td><td class="n">0</td></tr>
+<tr><td>Monitor settings and DirectDraw</td><td>programs</td><td class="n">33</td><td class="n">0</td></tr>
+<tr><td>DirectX, compositor and GDI</td><td>programs</td><td class="n">273</td><td class="n">9</td></tr>
+</table></figure>
+<h3>4.5 Installers</h3>
+<p>The installers of NVIDIA, Intel and AMD drivers were run with an emulated card that has only the vendor’s PCI identity. The NVIDIA installer ended as on Windows 11: the driver is installed and reports that the card does not work. Reaching that point needed changes far from graphics, among them device installation, application packages, signatures and system queries.</p>
+<h2>5. Discussion</h2>
+<p>The recording driver found faults that programs do not show. A wrong order of calls can produce a correct picture on an emulated card and a black screen on a real one. The method also corrected the tests: several expectations taken from documentation or from another Windows build turned out to be wrong on the reference build.</p>
+<p>Agreement with the emulated card is weaker evidence than it looks. The driver’s author also wrote the tests, and a vendor’s driver uses the interface in ways this driver does not. The pass counts show that two systems treat one driver alike; they do not measure how much of WDDM is covered.</p>
+<h2>6. Limitations</h2>
+<ul><li><b>No real card.</b> Nothing here has been confirmed on hardware. A virtual machine cannot show whether a vendor’s driver accepts a flip, real refresh timing, power changes or resets.</li>
+<li><b>Variable refresh rate.</b> Immediate flips reach the driver as needed, but no variable refresh rate monitor or driver was tested.</li>
+<li><b>Missing features.</b> Working native fences and user-mode submission, linked and hybrid cards, card partitioning, wireless displays and parts of the description of built-in panels are absent. Reporting version 3.2 does not mean that all of 3.2 is present.</li>
+<li><b>Versions 3.1 and 3.2.</b> Some tests stop Windows itself with the emulated driver, so LiberNT’s results there have no reference.</li>
+<li><b>Built-in panels.</b> Windows refuses the emulated card when it has one, for a reason not found.</li>
+<li><b>System sleep</b> was not tested.</li></ul>
+<h2>7. Open problems</h2>
+<p>On a GTX 960, the first flip synchronised with the refresh never completes [3]. The emulated card does not reproduce this. Two old DirectDraw games were slow in full screen on that card; two plausible causes were removed, and a log now records where the time goes, but the games have not been tried since. The repository’s status document lists the remaining questions.</p>
+<h2>8. Conclusion</h2>
+<p>An emulated card with a recording driver makes the graphics kernel of Windows 11 observable enough to serve as a reference for an open one. With it, LiberNT’s graphics kernel was brought into agreement on modes, flips, scheduling, failures and HDR for the cases tested. The next evidence has to come from real cards.</p>
+<h2>Availability</h2>
+<p>Sources, tests, the emulated card, virtual machine tools and measured rules are in the LoonieWDDM repository. Windows itself is not included. The repository is licensed under GPL-3.0; individual files keep their own licences.</p>
+<h2>Acknowledgements</h2>
+<p>This work depends on the contributors to LiberNT, ReactOS and Wine, and on QEMU. AI tools were used in development and in preparing this report. Windows and Direct3D are trademarks of Microsoft.</p>
+<h2>References</h2>
+<ol class="ref">
+<li>[1] Microsoft. Windows Display Driver Model (WDDM) design guide. Microsoft Learn. https://learn.microsoft.com/windows-hardware/drivers/display/</li>
+<li>[2] LiberNT. Source repository. https://github.com/LiberNT/LiberNT</li>
+<li>[3] LoonieDX: An Open Reimplementation of the Windows Graphics Stack, Verified by Differential Testing. Technical Report No. 1, 2026. https://github.com/BDmajora/LoonieDX</li>
+<li>[4] QEMU. https://www.qemu.org</li>
+</ol></div></body></html>

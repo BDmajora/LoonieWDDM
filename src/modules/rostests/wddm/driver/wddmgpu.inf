@@ -1,0 +1,71 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright 2026 LiberNT
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/25/2026,1.0.0.0
+CatalogFile=wddmgpu.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTx86,NTamd64,NTarm64,NTriscv64
+
+[Models.NTx86]
+%Device%=Gpu,PCI\VEN_1234&DEV_4C57
+
+[Models.NTamd64]
+%Device%=Gpu,PCI\VEN_1234&DEV_4C57
+
+[Models.NTarm64]
+%Device%=Gpu,PCI\VEN_1234&DEV_4C57
+
+[Models.NTriscv64]
+%Device%=Gpu,PCI\VEN_1234&DEV_4C57
+
+[Gpu.NT]
+FeatureScore=F8
+CopyFiles=DriverCopy
+AddReg=Gpu.AddReg
+
+[Gpu.NT.HW]
+AddReg=Gpu.HW.AddReg
+
+[Gpu.AddReg]
+HKR,,UserModeDriverName,0x00010000,"%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll"
+HKR,,InstalledDisplayDrivers,0x00010000,"wddmgpu_um"
+
+[Gpu.HW.AddReg]
+HKR,"Interrupt Management",,0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",,0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+
+[Gpu.NT.Services]
+AddService=wddmgpu,0x2,GpuService
+
+[GpuService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%13%\wddmgpu.sys
+
+[DestinationDirs]
+DriverCopy=13
+
+[DriverCopy]
+wddmgpu.sys
+wddmgpu_um.dll
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+wddmgpu.sys=1
+wddmgpu_um.dll=1
+
+[Strings]
+Provider="LiberNT WDDM tests"
+Device="LiberNT test GPU"
+Disk="LiberNT test GPU driver"
