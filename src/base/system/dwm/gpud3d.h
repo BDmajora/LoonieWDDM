@@ -39,6 +39,13 @@ BOOL DwmD3dWindow(const DWM_WIN *Window, const BYTE *Pixels, LONG OriginX, LONG 
 BOOL DwmD3dAnimatedWindow(const DWM_WIN *Window, const BYTE *Pixels, LONG OriginX, LONG OriginY);
 void DwmD3dCommitStableWindow(const DWM_WIN *Window);
 BOOL DwmD3dVisualTree(const DWM_WIN *Window, BOOL Topmost, LONG OriginX, LONG OriginY);
+void DwmD3dSetThumbnails(const DWM_THUMBNAIL *Thumbnails, ULONG Count);
+BOOL DwmD3dThumbnailPicture(const DWM_WIN *Window, const BYTE *Pixels, BOOL Changed);
+BOOL DwmD3dHasIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle);
+BOOL DwmD3dSetIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle,
+                        const ULONG *Pixels, ULONG *Scratch);
+BOOL DwmD3dPreview(const DWM_WIN *Window, LONG OriginX, LONG OriginY);
+BOOL DwmD3dThumbnails(const DWM_WIN *Window, LONG OriginX, LONG OriginY);
 BOOL DwmD3dBlurRect(const RECT *Rect, ULONG Radius);
 BOOL DwmD3dCaptureBackdrop(const DWM_WIN *Window, const RECTL *Rectangles,
                            LONG OriginX, LONG OriginY, ULONG Radius);
@@ -56,8 +63,13 @@ BOOL DwmD3dClientCopiesRetired(void);
 BOOL DwmD3dSkipsOccludedFrame(BOOL NewFrame);
 BOOL DwmD3dHasPointerImage(void);
 BOOL DwmD3dSetPointerImage(LONG Width, LONG Height, const ULONG *Image, const ULONG *Invert);
+void DwmD3dPlacePointer(const RECT *Rect);
 BOOL DwmD3dDrawPointer(const RECT *Rect);
 BOOL DwmD3dMirrorCanvas(HDC Screen, ULONG ReadRequest);
+void DwmD3dMagnify(const DWM_MAGNIFICATION *Magnification, LONG OriginX, LONG OriginY);
+void DwmD3dForLens(BOOL Lens);
+BOOL DwmD3dDrawBlack(const RECT *Rect);
+void DwmD3dReadLens(const RECT *Part, ULONGLONG Request, BOOL Drawn);
 DWM_GPU_RESULT DwmD3dEnd(void);
 BOOL DwmD3dPixelsPending(void);
 DWM_GPU_RESULT DwmD3dRetry(void);

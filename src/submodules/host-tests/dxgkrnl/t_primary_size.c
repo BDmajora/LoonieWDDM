@@ -176,7 +176,6 @@ static NTSTATUS APIENTRY DriverVisibility(IN_CONST_HANDLE Context, IN_CONST_PDXG
     return STATUS_SUCCESS;
 }
 
-/* Source 0 shows the desktop; source 1 has its own mode, or no path when Width is 0 */
 static PDXGKP_VIDPN NewVidPn(ULONG Width, ULONG Height)
 {
     PDXGKP_VIDPN v = DxgkpAllocateVidPn(&Adapter, SOURCES);

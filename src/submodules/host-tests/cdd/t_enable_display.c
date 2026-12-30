@@ -147,7 +147,6 @@ Enable(const char *Case, ULONG Mode, ULONG Count, ULONG Width, ULONG Refused, UL
     HOST_CHECK(HostPoolAllocations == HostPoolFrees);
 }
 
-/* The display starts at the listed rate Start, then the list has the rates First and Second */
 static VOID
 KeepRate(const char *Case, ULONG Start, ULONG Attributes, ULONG First, ULONG Second, ULONG SecondAttributes, ULONG Expected)
 {

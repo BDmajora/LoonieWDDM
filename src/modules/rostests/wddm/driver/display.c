@@ -825,10 +825,27 @@ NTSTATUS APIENTRY GpuGetPostCompositionCaps(IN_CONST_HANDLE hAdapter, IN_OUT_PDX
     return TraceDone(TRACE1(GetPostCompositionCaps, pCaps->VidPnSourceId), STATUS_SUCCESS);
 }
 
+/* The middle of a table, or the middle and the scale of a DXGI ramp */
+static ULONG64 RampValue(const D3DKMDT_GAMMA_RAMP *Ramp)
+{
+    ULONG64 Value = 0;
+
+    if (Ramp->Type == D3DDDI_GAMMARAMP_RGB256x3x16)
+        Value = Ramp->Data.pRgb256x3x16->Green[128];
+    else if (Ramp->Type == D3DDDI_GAMMARAMP_DXGI_1)
+    {
+        RtlCopyMemory(&Value, &Ramp->Data.pDxgi1->Scale.Green, sizeof(float));
+        RtlCopyMemory((PUCHAR)&Value + sizeof(float), &Ramp->Data.pDxgi1->GammaCurve[512].Green, sizeof(float));
+    }
+    return Value;
+}
+
 NTSTATUS APIENTRY GpuSetTargetGamma(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETTARGETGAMMA pSetTargetGamma)
 {
+    const D3DKMDT_GAMMA_RAMP *Ramp = &pSetTargetGamma->GammaRamp;
+
     UNREFERENCED_PARAMETER(hAdapter);
-    return TraceDone(TRACE2(SetTargetGamma, pSetTargetGamma->TargetId, pSetTargetGamma->GammaRamp.Type), STATUS_SUCCESS);
+    return TraceDone(TRACE5(SetTargetGamma, pSetTargetGamma->TargetId, 0, Ramp->Type, Ramp->DataSize, RampValue(Ramp)), STATUS_SUCCESS);
 }
 
 NTSTATUS APIENTRY GpuSetTargetContentType(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETTARGETCONTENTTYPE pSetContentType)
@@ -865,17 +882,9 @@ NTSTATUS APIENTRY GpuUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
 {
     const D3DKMDT_VIDPN_PRESENT_PATH *Path = &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
     const D3DKMDT_GAMMA_RAMP *Ramp = &Path->GammaRamp;
-    ULONG64 Value = 0;
 
     UNREFERENCED_PARAMETER(hAdapter);
-    if (Ramp->Type == D3DDDI_GAMMARAMP_RGB256x3x16)
-        Value = Ramp->Data.pRgb256x3x16->Green[128];
-    else if (Ramp->Type == D3DDDI_GAMMARAMP_DXGI_1)
-    {
-        RtlCopyMemory(&Value, &Ramp->Data.pDxgi1->Scale.Green, sizeof(float));
-        RtlCopyMemory((PUCHAR)&Value + sizeof(float), &Ramp->Data.pDxgi1->GammaCurve[512].Green, sizeof(float));
-    }
-    return TraceDone(TRACE5(UpdateActiveVidPnPresentPath, Path->VidPnSourceId, Path->VidPnTargetId, Ramp->Type, Ramp->DataSize, Value),
+    return TraceDone(TRACE5(UpdateActiveVidPnPresentPath, Path->VidPnSourceId, Path->VidPnTargetId, Ramp->Type, Ramp->DataSize, RampValue(Ramp)),
                      STATUS_SUCCESS);
 }
 

@@ -29,6 +29,15 @@ Rules seen from outside on Windows 11 build 26300.9457, with the emulated card. 
 - With hardware scheduling, every queue has its own fence; after a hang it jumps to its maximum so nobody waits forever.
 - The reference build keeps native fences off even for a driver that has them.
 
+## PCI Express, power and remapping
+
+- The card's BAR grows to the largest size that card, port and driver accept.
+- An engine without work and memory without contents lose power. Work waits until the driver has power back.
+- An idle card without a monitor goes to D3 as a whole. LiberNT does not do this yet.
+- After D3, Windows restores the BARs and only the payload size of the PCI Express controls. LiberNT restores all controls.
+- A driver that cannot reach all memory must accept remapped addresses, or it does not start (code 43).
+- The display device is closed before the driver stops, and stays closed.
+
 ## Rules used for measuring
 
 - A check that fails on Windows is a wrong check.

@@ -73,6 +73,7 @@ Delete `$LDX_WORK/wddmwin` when finished.
 - **Separate registry values with spaces.** Commas are ignored without a message.
 - **QEMU 11.0.3 can lose wake-ups.** The guest then waits for seconds. `win-gpu-tests.sh` keeps QEMU awake through `poke.py`.
 - **Run only one Windows machine at a time.** The port and the screen are fixed.
+- **Never run Direct3D 11 programs on Windows with Direct3D 12 options.** Windows stops with 0x119.
 - **`hwhang` needs `DriverOptions=38965`.** It checks resets of single engines, and 38961 leaves those out.
 - **Test the test on Windows with the same options.** A 3.x driver without a Direct3D driver shows no picture there.
 - **Tests run on Windows only when linked with LiberNT's `anyhost.c`.** Otherwise they exit at once.

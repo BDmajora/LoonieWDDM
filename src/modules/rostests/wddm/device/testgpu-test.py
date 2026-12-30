@@ -21,7 +21,7 @@ def command(op, length=0, value=0, target=0, source=0, rows=0, target_pitch=0, s
     return struct.pack('<IIIIQQIIII', op, length, value, rows, target, source, target_pitch, source_pitch, 0, 0)
 
 class Machine:
-    def __init__(self, binary):
+    def __init__(self, binary, driver='vfio-user-pci', machine=()):
         self.dir = tempfile.mkdtemp(prefix='testgpu.')
         path = lambda n: os.path.join(self.dir, n)
         self.trace = path('trace')
@@ -32,7 +32,8 @@ class Machine:
         self.qemu = subprocess.Popen(['qemu-system-x86_64', '-machine', 'q35,accel=qtest,memory-backend=ram', '-m', '256',
             '-object', 'memory-backend-memfd,id=ram,size=256M,share=on', '-display', 'none', '-nodefaults', '-serial', 'none', '-qtest-log', 'none',
             '-qtest', 'unix:' + path('qtest'), '-device',
-            '{"driver":"vfio-user-pci","bus":"pcie.0","addr":"05.0","socket":{"type":"unix","path":"%s"}}' % path('gpu')])
+            '{"driver":"%s","bus":"pcie.0","addr":"05.0","socket":{"type":"unix","path":"%s"}}' % (driver, path('gpu')), *machine],
+            env=dict(os.environ, LD_PRELOAD=LIBRARY) if driver != 'vfio-user-pci' else None)
         self.link = listener.accept()[0].makefile('rwb', buffering=0)
         listener.close()
         self.config(0x10, REG); self.config(0x18, VRAM | 0xC); self.config(0x1C, 0); self.config(0x04, 0x406)
@@ -87,6 +88,7 @@ class TestGpu(unittest.TestCase):
         for reg, value in (('ADDRESS_LOW', base if at is None else at), ('ADDRESS_HIGH', 0), ('ROOT_LOW', root & 0xFFFFFFFF),
                            ('ROOT_HIGH', root >> 32), ('LENGTH', len(data)), ('FENCE', fence), ('SUBMIT', 1)):
             self.m.write(engine(e, reg), value)
+        self.m.read(engine(e, 'COMPLETED'))
 
     # One table per level at VRAM 0, 0x1000 and 0x2000, which maps the first 2 MB
     def tables(self, *entries):
@@ -285,6 +287,79 @@ class TestGpu(unittest.TestCase):
         self.m.write(R['REG_RESET'], 1)
         self.assertEqual((self.m.read(R['REG_IRQ_STATUS']), self.m.read(head(1, 'CONNECTED'))), (0, 0))
 
+ECAM, REBAR = 0xB0000000, 0x100
+
+@unittest.skipUnless(len(sys.argv) > 2 and sys.argv[2].endswith('.so'), 'needs pciecard.so as the second argument')
+class ResizableBar(unittest.TestCase):
+    def setUp(self):
+        signal.alarm(60)
+        with unittest.mock.patch.dict(os.environ, TESTGPU_EXPRESS='1024'):
+            self.m = Machine(BINARY, 'testgpu-pcie')
+        self.m.ask('outl', 0xCF8, 0x80000064); self.m.ask('outl', 0xCFC, 0)
+        self.m.ask('outl', 0xCF8, 0x80000060); self.m.ask('outl', 0xCFC, ECAM | 1)
+
+    def tearDown(self):
+        self.m.close(); signal.alarm(0)
+
+    def extended(self, reg, value=None):
+        address = ECAM + (5 << 15) + reg
+        return self.m.ask('readl', address) if value is None else self.m.ask('writel', address, value)
+
+    def size(self):
+        self.m.config(0x18, 0xFFFFFFFF); self.m.config(0x1C, 0xFFFFFFFF)
+        return (~(self.m.config(0x1C) << 32 | self.m.config(0x18) & ~0xF) & 0xFFFFFFFFFFFFFFFF) + 1
+
+    def place(self, address):
+        self.m.config(0x18, address & 0xFFFFFFFF); self.m.config(0x1C, address >> 32); self.m.config(0x04, 0x406)
+
+    def test_capability(self):
+        self.assertEqual(self.extended(REBAR), 0x00010015)
+        self.assertEqual(self.extended(REBAR + 4), 0xF << 11)
+        self.assertEqual(self.extended(REBAR + 8), 7 << 8 | 1 << 5 | 2)
+
+    def test_every_size(self):
+        for index in (7, 8, 9, 10, 8):
+            self.m.config(0x04, 0)
+            self.extended(REBAR + 8, index << 8)
+            self.assertEqual(self.extended(REBAR + 8), index << 8 | 1 << 5 | 2)
+            self.assertEqual(self.size(), 1 << index + 20)
+
+    def test_an_unsupported_size_is_ignored(self):
+        self.m.config(0x04, 0)
+        for index in (6, 11, 31):
+            self.extended(REBAR + 8, index << 8)
+            self.assertEqual((self.extended(REBAR + 8) >> 8, self.size()), (7, 128 << 20))
+
+    def test_window_reaches_all_of_the_memory(self):
+        base = 0x4000000000
+        self.place(base)
+        self.m.store(base + 0x1000, b'near')
+        self.assertNotEqual(self.m.load(base + (512 << 20), 4), b'far!')
+        self.m.config(0x04, 0); self.extended(REBAR + 8, 10 << 8); self.place(base)
+        self.m.store(base + (1000 << 20), b'far!')
+        self.assertEqual((self.m.load(base + 0x1000, 4), self.m.load(base + (1000 << 20), 4)), (b'near', b'far!'))
+
+@unittest.skipUnless(len(sys.argv) > 2 and sys.argv[2].endswith('.so'), 'needs pciecard.so as the second argument')
+class Messages(unittest.TestCase):
+    def setUp(self):
+        signal.alarm(60)
+        with unittest.mock.patch.dict(os.environ, TESTGPU_EXPRESS='1024', TESTGPU_MESSAGES='1'):
+            self.m = Machine(BINARY, 'testgpu-pcie')
+
+    def tearDown(self):
+        self.m.close(); signal.alarm(0)
+
+    def pending(self): return self.m.read(R['MESSAGE_PENDING'])
+
+    def test_each_engine_has_its_message(self):
+        self.assertEqual((self.m.read(R['REG_MESSAGES']), self.m.config(0xB0) & 0x7FF00FF), (4, 0x30011))
+        self.m.config(0xB0, 0x80000000)
+        for message in range(4):
+            self.m.write(R['MESSAGE_TABLE'] + message * 16, 0xFEE00000); self.m.write(R['MESSAGE_TABLE'] + message * 16 + 8, 0x40 + message)
+            self.m.write(R['MESSAGE_TABLE'] + message * 16 + 12, 0)
+        self.assertEqual(self.m.read(R['REG_CONNECTED']), 15)
+
 if __name__ == '__main__':
     BINARY = os.path.abspath(sys.argv.pop(1))
+    LIBRARY = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 and sys.argv[1].endswith('.so') else ''
     unittest.main()

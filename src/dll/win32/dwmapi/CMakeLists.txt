@@ -7,6 +7,8 @@ list(APPEND SOURCE
      dwmapi_private.c
      dxsurface.c
      flush.c
+     iconic.c
+     sharedthumb.c
      timing.c)
 
 add_library(dwmapi MODULE

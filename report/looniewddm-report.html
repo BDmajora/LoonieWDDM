@@ -25,10 +25,10 @@ code { font-family: "Liberation Mono", monospace; font-size: .86em; hyphens: non
 .keep { break-inside: avoid; }
 ul { margin: 0 0 5pt; padding-left: 12pt; } li { margin-bottom: 1.5pt; }
 </style></head><body>
-<div class="bar"><span><b>LoonieWDDM Technical Report</b> No. 1</span><span>28 December 2026</span><span>Not peer reviewed</span></div>
+<div class="bar"><span><b>LoonieWDDM Technical Report</b> No. 1</span><span>29 December 2026</span><span>Not peer reviewed</span></div>
 <h1>LoonieWDDM: Bringing an Open Graphics Kernel to the Behaviour of Windows 11 with an Emulated Card</h1>
 <p class="auth">The LoonieWDDM contributors</p><p class="aff">Based on LiberNT and other open source projects credited in the text</p>
-<div class="abs"><p><b>Abstract.</b> Graphics drivers for Windows rely on behaviour of the operating system that its documentation leaves open. We describe the reworking of the graphics kernel of LiberNT, a free NT operating system, toward the behaviour of Windows 11. The main tool is an emulated graphics card whose driver records every call it receives. The same driver and the same test programs run on both systems, so that differences appear as failed checks. Drivers of the Windows Display Driver Model (WDDM) up to version 3.2 start, and hardware scheduling, hardware flip queues, HDR, overlay planes and clones with different refresh rates work with the emulated card. The final build passed all 37 tests of the emulated card. Several features of recent WDDM versions are missing, and no part of this work has been shown to work on a real card.</p>
+<div class="abs"><p><b>Abstract.</b> Graphics drivers for Windows rely on behaviour of the operating system that its documentation leaves open. We describe the reworking of the graphics kernel of LiberNT, a free NT operating system, toward the behaviour of Windows 11. The main tool is an emulated graphics card whose driver records every call it receives. The same driver and the same test programs run on both systems, so that differences appear as failed checks. Drivers of the Windows Display Driver Model (WDDM) up to version 3.2 start, and hardware scheduling, hardware flip queues, HDR, overlay planes, clones with different refresh rates, Resizable BAR and remapped memory access work with the emulated card. The final build passed all 37 tests of the emulated card. Several features of recent WDDM versions are missing, and no part of this work has been shown to work on a real card.</p>
 <p><b>Keywords:</b> WDDM, graphics kernel, device emulation, operating system compatibility, differential testing</p></div>
 <div class="rule"></div>
 <div class="cols">
@@ -49,7 +49,7 @@ ul { margin: 0 0 5pt; padding-left: 12pt; } li { margin-bottom: 1.5pt; }
 <h3>3.2 Differential testing</h3>
 <p>Each question starts as a test on Windows 11. A check that fails there is a wrong expectation. The test then has to fail on LiberNT, the code is changed, and a second run confirms the change. Windows runs in a throwaway copy of a reference image, and is observed from outside only: results, calls to the driver, and its own event log. No leaked source was used.</p>
 <h3>3.3 Forced interleavings</h3>
-<p>Races rarely repeat in a running system. For these, 129 host tests compile the real kernel functions into Linux programs and force one order of events each. All of them passed on 28 December 2026.</p>
+<p>Races rarely repeat in a running system. For these, 165 host tests of the graphics kernel, win32k and the PCI driver compile the real kernel functions into Linux programs and force one order of events each. All of them passed on 29 December 2026.</p>
 <h2>4. Results</h2>
 <h3>4.1 Emulated card</h3>
 <p>Table 1 lists selected tests. The number of checks differs between systems because a test checks every call it finds in the record, and the number of calls varies with speed.</p>
@@ -80,7 +80,18 @@ ul { margin: 0 0 5pt; padding-left: 12pt; } li { margin-bottom: 1.5pt; }
 <tr><td>Monitor settings and DirectDraw</td><td>programs</td><td class="n">33</td><td class="n">0</td></tr>
 <tr><td>DirectX, compositor and GDI</td><td>programs</td><td class="n">273</td><td class="n">9</td></tr>
 </table></figure>
-<h3>4.5 Installers</h3>
+<h3>4.5 PCI Express, power and remapping</h3>
+<p>For the second part of the work the emulated card moved behind a PCI Express root port. Its memory window grows to the largest size that card, port and driver accept (Resizable BAR). Engines and memory without work lose power. A driver that cannot reach all memory gets logical addresses from an IOMMU, and the emulator confirmed that translation was on (Table 3).</p>
+<p>The traces showed a detail that is easy to miss: after deep sleep, Windows restores the memory windows and the payload size, but none of the other PCI Express controls. LiberNT restores them all. Two faults of LiberNT’s own came to light when the card was removed under load: destroyed memory kept the driver from being stopped, and win32k could open a display that was being removed.</p>
+<figure><figcaption><b>Table 3.</b> The emulated card on PCI Express, as checks / failures.</figcaption>
+<table><tr><th>Test</th><th class="n">Windows 11</th><th class="n">Before</th><th class="n">After</th></tr>
+<tr><td>Resizable BAR</td><td class="n">19 / 0</td><td class="n">19 / 2</td><td class="n">19 / 0</td></tr>
+<tr><td>MSI-X</td><td class="n">247 / 0</td><td class="n">239 / 0</td><td class="n">239 / 0</td></tr>
+<tr><td>Power components</td><td class="n">1,638,102 / 0</td><td class="n">no end</td><td class="n">2,735,356 / 0</td></tr>
+<tr><td>Remapping, 32-bit card</td><td class="n">185 / 0</td><td class="n">128 / 7</td><td class="n">136 / 0</td></tr>
+<tr><td>Remapping, 47-bit card</td><td class="n">176 / 0</td><td class="n">not run</td><td class="n">130 / 0</td></tr>
+<tr><td>Removal, 24 rounds</td><td class="n">not run</td><td class="n">bugcheck</td><td class="n">0 failures</td></tr></table></figure>
+<h3>4.6 Installers</h3>
 <p>The installers of NVIDIA, Intel and AMD drivers were run with an emulated card that has only the vendor’s PCI identity. The NVIDIA installer ended as on Windows 11: the driver is installed and reports that the card does not work. Reaching that point needed changes far from graphics, among them device installation, application packages, signatures and system queries.</p>
 <h2>5. Discussion</h2>
 <p>The recording driver found faults that programs do not show. A wrong order of calls can produce a correct picture on an emulated card and a black screen on a real one. The method also corrected the tests: several expectations taken from documentation or from another Windows build turned out to be wrong on the reference build.</p>
@@ -91,6 +102,7 @@ ul { margin: 0 0 5pt; padding-left: 12pt; } li { margin-bottom: 1.5pt; }
 <li><b>Missing features.</b> Working native fences and user-mode submission, linked and hybrid cards, card partitioning, wireless displays and parts of the description of built-in panels are absent. Reporting version 3.2 does not mean that all of 3.2 is present.</li>
 <li><b>Versions 3.1 and 3.2.</b> Some tests stop Windows itself with the emulated driver, so LiberNT’s results there have no reference.</li>
 <li><b>Built-in panels.</b> Windows refuses the emulated card when it has one, for a reason not found.</li>
+<li><b>Power and remapping.</b> An idle card is not sent to D3 as a whole, illegal memory accesses are not reported, and interrupts are not remapped.</li>
 <li><b>System sleep</b> was not tested.</li></ul>
 <h2>7. Open problems</h2>
 <p>On a GTX 960, the first flip synchronised with the refresh never completes [3]. The emulated card does not reproduce this. Two old DirectDraw games were slow in full screen on that card; two plausible causes were removed, and a log now records where the time goes, but the games have not been tried since. The repository’s status document lists the remaining questions.</p>

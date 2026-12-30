@@ -33,7 +33,7 @@ AddReg=Gpu.AddReg
 AddReg=Gpu.HW.AddReg
 
 [Gpu.AddReg]
-HKR,,UserModeDriverName,0x00010000,"%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll"
+HKR,,UserModeDriverName,0x00010000,"%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll","%13%\wddmgpu_um.dll"
 HKR,,InstalledDisplayDrivers,0x00010000,"wddmgpu_um"
 
 [Gpu.HW.AddReg]
@@ -50,6 +50,10 @@ ServiceType=1
 StartType=3
 ErrorControl=0
 ServiceBinary=%13%\wddmgpu.sys
+AddReg=GpuService.AddReg
+
+[GpuService.AddReg]
+HKR,Parameters,DmaRemappingCompatible,0x00010001,3
 
 [DestinationDirs]
 DriverCopy=13

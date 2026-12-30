@@ -16,7 +16,6 @@ static DXGKRNL_ADAPTER Adapter;
 static DXGKRNL_PROCESS Process;
 static DXGKRNL_DEVICE SystemDevice;
 
-/* The adapter's rundown has started: it takes no new user */
 BOOLEAN DxgkReferenceAdapter(PDXGKRNL_ADAPTER a) { return FALSE; }
 BOOLEAN DxgkPagingOperationSupported(PDXGKRNL_ADAPTER a, DXGKRNL_PAGING_OP_TYPE Type) { return TRUE; }
 BOOLEAN DxgkBeginKmdTransaction(PDXGKRNL_ADAPTER a)

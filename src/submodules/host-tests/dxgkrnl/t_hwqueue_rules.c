@@ -66,7 +66,6 @@ test_priorities(VOID)
     HOST_CHECK(Properties.gracePeriodLowerPriority == 0);
 }
 
-/* An engine is done only up to the packet before the oldest one that still runs */
 static VOID
 test_completed(VOID)
 {

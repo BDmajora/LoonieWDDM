@@ -38,11 +38,17 @@ Two registry values of the service `wddmgpu` choose the version: `DriverVersion`
 | 64 | Fixed source for each output | 65536 | Hardware flip queue |
 | 128 | Clones | 131072 | Native fences offered |
 | 256 | Monitor data from the test | 262144 | Built-in panel |
-| 512 | Turned monitors | | |
+| 512 | Turned monitors | 1048576 | Power components |
+| 2097152 | D3 when idle | 4194304 | Remapped addresses (IOMMU) |
+| 8388608 | Aperture segment | | |
 
 `LinkInfo=0` leaves out `DxgkDdiUpdateMonitorLinkInfo`, which Windows 11 requires from drivers of version 3.2.
 
 Some combinations only make sense on one system; [Windows behaviour](windows-behaviour.md) names the option used for each test.
+
+## PCI Express
+
+`PCIE=1024` puts the card behind a real root port with a Resizable BAR of up to 1024 MB, MSI-X and power management (`device/pciecard.c`). `TESTGPU_LOSE_SETTINGS=1` makes it forget its BARs and controls in D3, as many real cards do. With an emulated VT-d unit in QEMU, the remapping tests show whether the card really gets logical addresses.
 
 ## Pretending to be a vendor's card
 

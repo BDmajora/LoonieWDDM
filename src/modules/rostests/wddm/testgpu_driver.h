@@ -15,7 +15,6 @@
 #define TESTGPU_SEGMENT_APERTURE    2
 #define TESTGPU_SEGMENT_BASE        0x20000000ull
 #define TESTGPU_APERTURE_BASE       0x40000000ull
-#define TESTGPU_APERTURE_SIZE       0x10000000ull
 #define TESTGPU_PITCH_ALIGNMENT     64
 
 #define TESTGPU_OPTION_MPO          0x00000001
@@ -49,13 +48,24 @@
 #define TESTGPU_FENCE_STRIDE        64
 /* The first monitor is the panel of the machine. It can show HDR, and only the answer about the panel says that its link can */
 #define TESTGPU_OPTION_PANEL        0x40000
+#define TESTGPU_OPTION_D3D12        0x80000
+/* Runtime power management: a power component for each engine, one for the memory and one that is the driver's own */
+#define TESTGPU_OPTION_POWER        0x100000
+/* With TESTGPU_OPTION_POWER, one more component, that lets the whole card go to D3 */
+#define TESTGPU_OPTION_D3           0x200000
+/* The driver has the interface of WDDM 3.0 and takes logical addresses, so its card can be behind an IOMMU */
+#define TESTGPU_OPTION_IOMMU        0x400000
+/* Allocations in system memory go through the aperture segment instead of the GPU's page tables alone */
+#define TESTGPU_OPTION_APERTURE     0x800000
+#define TESTGPU_POWER_MEMORY        TESTGPU_ENGINES
+#define TESTGPU_POWER_OTHER         (TESTGPU_ENGINES + 1)
+#define TESTGPU_POWER_D3            (TESTGPU_ENGINES + 2)
 #define TESTGPU_PANEL               0
 /* What Arguments[5 + monitor] of SetTimings says: the turn of a lit monitor, and the size of its source */
 #define TESTGPU_TIMING_STATE(Rotation, Width, Height) ((ULONG64)(Rotation) << 56 | (ULONG64)(Width) << 24 | (Height))
 /* DXGKQAITYPE_INTEGRATED_DISPLAY_DESCRIPTOR of WDDM 2.3 and its successor of 2.4 */
 #define TESTGPU_QUERY_PANEL         17
 #define TESTGPU_QUERY_PANEL2        23
-/* The color of the pixel whose place in a pointer shape is recorded */
 #define TESTGPU_POINTER_MARK        0x123456
 
 typedef enum _TESTGPU_DDI
@@ -115,18 +125,16 @@ typedef struct _TESTGPU_USER_COMMAND
 #define TESTGPU_ESCAPE_READ         1
 #define TESTGPU_ESCAPE_WRITE        2
 #define TESTGPU_ESCAPE_TRACE        3
-/* Gives the monitor of head Offset the Count bytes at Records as its descriptor, read when it is connected next. The driver
- * recommends 1366x768 at Value tenths of a Hz for it unless Value is 0. */
+/* Offset is the head, Count the bytes; the driver recommends 1366x768 at Value tenths of a Hz unless it is 0 */
 #define TESTGPU_ESCAPE_DESCRIPTOR   4
 
-/* Maps the registers and the trace into the calling process, at the addresses First and Last, for one process at a time.
- * Windows 11 holds the escapes back while a flip waits for its vertical blank. */
+/* For one process at a time. Windows 11 holds the escapes back while a flip waits for its vertical blank. */
 #define TESTGPU_ESCAPE_MAP          5
 #define TESTGPU_ESCAPE_UNMAP        6
 
 #define TESTGPU_DESCRIPTOR_SIZE     512
 
-#define TESTGPU_TRACE_SIZE          16384
+#define TESTGPU_TRACE_SIZE          65536
 
 typedef struct _TESTGPU_TRACE
 {
@@ -148,4 +156,4 @@ typedef struct _TESTGPU_ESCAPE
     TESTGPU_TRACE_RECORD Records[1];
 } TESTGPU_ESCAPE, *PTESTGPU_ESCAPE;
 
-#endif /* _TESTGPU_DRIVER_H_ */
+#endif

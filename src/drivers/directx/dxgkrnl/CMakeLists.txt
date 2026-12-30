@@ -27,7 +27,12 @@ list(APPEND SOURCE
     flipqueue_core.c
     fence_core.c
     node_stats_core.c
+    nodepower.c
+    nodepower_core.c
+    remap.c
+    remap_core.c
     dma_core.c
+    rebar_core.c
     residency_core.c
     paging_core.c
     display_core.c

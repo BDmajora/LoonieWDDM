@@ -9,6 +9,7 @@
 #include "drivers/directx/dxgkrnl/vidmm_worker_drain_core.c"
 #include "drivers/directx/dxgkrnl/residency_core.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 static ULONG PageRequests;
 static ULONG ContiguousRequests;

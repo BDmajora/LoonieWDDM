@@ -514,7 +514,6 @@ PDEVOBJ_vFilterDriverHooks(
     }
 }
 
-/* The rate the monitor of the display runs at, or 0 when its driver does not tell */
 ULONG
 PDEVOBJ_ulShownRefreshRate(
     _In_ PGRAPHICS_DEVICE pGraphicsDevice)

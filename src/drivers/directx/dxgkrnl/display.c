@@ -2369,7 +2369,6 @@ DxgkpCtaLuminance(_In_ UCHAR CodeValue)
     return (ULONG)((DxgkpCtaLuminanceTable[CodeValue & 31] << (CodeValue >> 5)) >> 16);
 }
 
-/* The first CTA-861 data block of a tag whose payload starts with Prefix: Block points at the payload, Length counts it. */
 static BOOLEAN
 DxgkpFindCtaBlock(
     _In_reads_(Count) UCHAR (*Extensions)[128],
@@ -2414,7 +2413,6 @@ DxgkpFindCtaBlock(
     return FALSE;
 }
 
-/* A block with an extended tag (tag code 7), which is the first byte of Block */
 static BOOLEAN
 DxgkpFindCtaExtendedBlock(
     _In_reads_(Count) UCHAR (*Extensions)[128],
@@ -2515,10 +2513,7 @@ DxgkpEdidColorimetry(
     }
 }
 
-/*
- * Tells the driver the colorimetry of the monitor on a target: when it arrives, when it changes and, as Windows 11
- * does from WDDM 2.5 on, after every mode set.
- */
+/* Windows 11 repeats the colorimetry after every mode set from WDDM 2.5 on. */
 VOID
 DxgkpReportTargetColorimetry(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -2658,7 +2653,7 @@ DxgkpReportTargetColorimetry(
 typedef struct _DXGKP_HDR_SINK
 {
     BOOLEAN St2084;             /* HDR static metadata block: SMPTE ST 2084 */
-    BOOLEAN DeepColor;          /* 10 bits per color or more */
+    BOOLEAN DeepColor;
     BOOLEAN ColorimetryBlock;   /* a colorimetry data block is present */
     BOOLEAN Bt2020Rgb;
     BOOLEAN Bt2020Ycc;
@@ -2915,7 +2910,6 @@ DxgkpOpenMonitorDataStore(
                     ZwOpenKey(Key, KEY_QUERY_VALUE, &Attributes);
 }
 
-/* Takes over what the user chose for the monitor that is on the target now */
 static VOID
 DxgkpRecallAdvancedColor(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -3120,7 +3114,6 @@ DxgkAdvancedColorSourceActive(
             (LONG)(1UL << VidPnSourceId)) != 0;
 }
 
-/* Whether HDR was asked for on an output of the source, in the committed topology, that can show it */
 static BOOLEAN
 DxgkpSourceWantsHdr(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -3576,7 +3569,6 @@ DxgkTargetEnumEscape(
     return STATUS_SUCCESS;
 }
 
-/* The timing a path of the committed topology drives its target with */
 NTSTATUS
 DxgkTargetModeEscape(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -3719,7 +3711,6 @@ DxgkpHashMode(
     return Hash;
 }
 
-/* Identifies what VidPn shows from Source: its outputs, the connections of their monitors, their timings and the size and format of its primary */
 static ULONG64
 DxgkpSourceMode(
     _In_ PDXGKP_VIDPN VidPn,
@@ -3761,7 +3752,6 @@ DxgkpSourceMode(
     return Hash != 0 ? Hash : 1;
 }
 
-/* The sources that VidPn changes, and in Lost those it leaves without an output */
 static ULONG
 DxgkpChangedSources(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -5238,6 +5228,8 @@ DxgkpDisplayCommitVidPnCandidateWithTarget(
         }
         DxgkpRecordCommittedMultisampling(Adapter, VidPn, TopologyEmpty);
         DxgkpRecordAdvancedColor(Adapter, VidPn, TopologyEmpty, TimingPaths, TimingCount);
+        if (!TopologyEmpty)
+            DxgkGammaTimingsSet(Adapter, VidPn);
         if (TimingResults.ConnectionStatusChanges)
         {
             /* The driver queued connection changes.  The rebuild worker
@@ -6696,7 +6688,6 @@ DxgkpFindSourceMonitor(
     _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId,
     _Out_ D3DDDI_VIDEO_PRESENT_TARGET_ID *TargetId);
 
-/* Whether the driver can show CloneOf on the monitor of VidPnSourceId as well */
 static BOOLEAN
 DxgkpSupportsClone(
     _In_ PDXGKRNL_ADAPTER Adapter,

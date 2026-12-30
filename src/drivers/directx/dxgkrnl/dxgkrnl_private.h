@@ -58,6 +58,7 @@
 #include "process_lifetime_core.h"
 #include "caps_core.h"
 #include "node_stats_core.h"
+#include "nodepower_core.h"
 #include "postdisplay_core.h"
 #include "vsync_power_core.h"
 #include "vidsch_policy_core.h"
@@ -206,6 +207,7 @@ typedef struct _DXGKRNL_MINIPORT_CONTEXT  DXGKRNL_MINIPORT_CONTEXT;
 typedef struct _DXGKRNL_MINIPORT_CONTEXT *PDXGKRNL_MINIPORT_CONTEXT;
 
 typedef struct _DXGKRNL_ADAPTER           DXGKRNL_ADAPTER;
+typedef struct _DXGK_REMAP_DOMAIN DXGK_REMAP_DOMAIN, *PDXGK_REMAP_DOMAIN;
 typedef struct _DXGKRNL_ADAPTER          *PDXGKRNL_ADAPTER;
 
 typedef struct _DXGKRNL_DEVICE            DXGKRNL_DEVICE;
@@ -590,7 +592,17 @@ typedef struct _DXGKRNL_POWER_COMPONENT
     volatile LONG                RequestedFState;
     volatile LONG                LastFState;
     volatile LONG                Active;
+    KEVENT                       ActiveEvent;
 } DXGKRNL_POWER_COMPONENT, *PDXGKRNL_POWER_COMPONENT;
+
+typedef struct _DXGKRNL_NODE_POWER
+{
+    DXGK_NODE_POWER              Core;
+    ULONG                        Component;
+    /* Allocations in a segment of memory, also while its power is not managed */
+    ULONG                        Placed;
+    KEVENT                       ReadyEvent;
+} DXGKRNL_NODE_POWER, *PDXGKRNL_NODE_POWER;
 
 /* ========================================================================
  * DXGKP_ACPI_EVENTS
@@ -653,7 +665,6 @@ typedef struct _DXGKRNL_SOURCE_PRIMARY
     BOOLEAN                     ScannedOut;
 } DXGKRNL_SOURCE_PRIMARY, *PDXGKRNL_SOURCE_PRIMARY;
 
-/* What the desktop's device keeps open to copy a source's staging surface into its primary */
 typedef struct _DXGKRNL_CDD_BINDINGS
 {
     D3DKMT_HANDLE               Shadow;
@@ -705,6 +716,10 @@ struct _DXGKRNL_ADAPTER
 {
     /* Back-pointer to the per-miniport driver context. */
     PDXGKRNL_MINIPORT_CONTEXT   MiniportContext;
+    /* Only while the card uses logical addresses */
+    struct _DXGK_REMAP_DOMAIN  *Remap;
+    /* The driver maps aperture segments from a list of its addresses instead of an MDL */
+    BOOLEAN                     MapsAperturePages;
 
     /*
      * PnP device object trio.
@@ -934,9 +949,9 @@ struct _DXGKRNL_ADAPTER
     UCHAR                       DriverFeatureSupportState[DXGK_DRIVER_FEATURE_MAX];
     BOOLEAN                     HwSchEnabled;
     BOOLEAN                     HwFlipQueueEnabled;
-    struct _DXGK_FLIP_LOG      *FlipLogs;                   /* of each source's layers */
+    struct _DXGK_FLIP_LOG      *FlipLogs;
     LONG64                      FlipLogGeneration[32];      /* reset the driver got a source's logs after, plus one; under the KMD transaction */
-    DECLSPEC_ALIGN(8) volatile LONG64 FlipShownAt[32];      /* performance count of a source's last flip */
+    DECLSPEC_ALIGN(8) volatile LONG64 FlipShownAt[32];
     LUID                        AdapterLuid;
 
     /*
@@ -990,6 +1005,13 @@ struct _DXGKRNL_ADAPTER
     /* Serializes packet charges and timestamped snapshots for the adapter,
      * its processes and system work. Never acquired from the miniport ISR. */
     KSPIN_LOCK                 NodeStatisticsLock[DXGK_MAX_TRACKED_NODES];
+    /* NodePowerLock covers the rest */
+    KSPIN_LOCK                 NodePowerLock;
+    DXGKRNL_NODE_POWER         NodePower[DXGK_MAX_TRACKED_NODES];
+    KTIMER                     NodePowerTimer;
+    KDPC                       NodePowerDpc;
+    BOOLEAN                    NodePowerOpen;
+    BOOLEAN                    NodePowerTimerArmed;
     DXGKRNL_NODE_STATISTICS     NodeStatistics[DXGK_MAX_TRACKED_NODES];
 
     /*
@@ -1275,8 +1297,8 @@ struct _DXGKRNL_ADAPTER
     BOOLEAN                     SharedPrimaryIsGopBacked;
     /* Guarded by SharedPrimaryMutex */
     DXGKRNL_SOURCE_PRIMARY      SourcePrimaries[DXGKRNL_MAX_SOURCE_PRIMARIES];
-    DXGKRNL_SOURCE_PRIMARY      NextSourcePrimaries[DXGKRNL_MAX_SOURCE_PRIMARIES];  /* named by a commit, not shown yet */
-    DXGKRNL_SOURCE_PRIMARY      SourceShadows[DXGKRNL_MAX_SOURCE_PRIMARIES];        /* linear, made with the first copied frame */
+    DXGKRNL_SOURCE_PRIMARY      NextSourcePrimaries[DXGKRNL_MAX_SOURCE_PRIMARIES];
+    DXGKRNL_SOURCE_PRIMARY      SourceShadows[DXGKRNL_MAX_SOURCE_PRIMARIES];
     D3DKMT_HANDLE               SharedShadowResourceHandle;
     D3DKMT_HANDLE               SharedShadowGlobalShareHandle;
     HANDLE                      SharedShadowAllocationHandle;
@@ -1349,8 +1371,8 @@ struct _DXGKRNL_ADAPTER
     PVOID                       SourceGammaBuffer[DXGKP_GAMMA_SOURCES];
     D3DDDI_GAMMARAMP_TYPE       SourceGammaType[DXGKP_GAMMA_SOURCES];
     LIST_ENTRY                  DeviceGammaList;            /* DXGKP_DEVICE_GAMMA; VidPnMutex */
-    volatile LONG               RepaintQueued;              /* DxgkDisplayQueueRepaint */
-    volatile LONG64             ChildPollTime[4];           /* Last poll of each strength; DxgkpBeginChildPoll */
+    volatile LONG               RepaintQueued;
+    volatile LONG64             ChildPollTime[4];
 
     /*
      * Advanced colour (HDR), per target.  Requested is what the user asked
@@ -1489,7 +1511,6 @@ struct _DXGKRNL_ADAPTER
     DECLSPEC_ALIGN(8) volatile LONG64 VsyncScanoutSequence[32];
     /* Mode sets the miniport accepted for each source. */
     DECLSPEC_ALIGN(8) volatile LONG64 ScanoutModeSetGeneration[32];
-    /* The size of the desktop each source shows */
     DECLSPEC_ALIGN(8) volatile LONG64 ScanoutSourceSize[32];
     /* The quarter turns between that desktop and the source; changes under SharedPrimaryMutex */
     volatile LONG SourceTurns[32];
@@ -5326,6 +5347,8 @@ typedef struct _DXGKRNL_PAGING_OP
     ULONG                       SourceSegmentId;
     LARGE_INTEGER               SourceSegmentAddress;
     PMDL                        SourceMdl;
+    /* DxgkPagingOpMapAperture: the kernel address of the same memory */
+    PVOID                       SourceMemory;
     ULONG                       DestinationSegmentId;
     LARGE_INTEGER               DestinationSegmentAddress;
     PMDL                        DestinationMdl;
@@ -5989,6 +6012,67 @@ DxgkDiagSequence(VOID)
 {
     return InterlockedIncrement64(&DxgkDiagGlobalSequence);
 }
+
+VOID DxgkPagingFillApertureMap(_In_ PDXGKRNL_ADAPTER Adapter, _In_ CONST DXGKRNL_PAGING_OP *Op, _Inout_ DXGKARG_BUILDPAGINGBUFFER *BuildArgs);
+
+/* remap.c */
+VOID DxgkRemapInitialize(VOID);
+NTSTATUS DxgkRemapStart(_In_ PDXGKRNL_ADAPTER Adapter);
+VOID DxgkRemapStop(_In_ PDXGKRNL_ADAPTER Adapter);
+/* Every buffer the card reads or writes in system memory is mapped once, before its address is asked for */
+NTSTATUS DxgkRemapMemory(_In_ PDXGKRNL_ADAPTER Adapter, _In_ PVOID VirtualAddress, _In_ SIZE_T Bytes);
+/* Contiguous for the card. The address of Owner then stands for the first page. */
+NTSTATUS DxgkRemapPages(_In_ PDXGKRNL_ADAPTER Adapter, _In_ PVOID Owner, _In_reads_opt_(PageCount) PPFN_NUMBER Pages, _In_ PFN_NUMBER FirstPage, _In_ SIZE_T PageCount);
+VOID DxgkRemapRelease(_In_opt_ PVOID VirtualAddress);
+PHYSICAL_ADDRESS DxgkGetDeviceAddress(_In_opt_ PDXGKRNL_ADAPTER Adapter, _In_ PVOID VirtualAddress);
+
+/* nodepower.c */
+
+BOOLEAN
+DxgkUseNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter,
+    _In_ ULONG Node,
+    _Out_ PBOOLEAN Counted);
+
+VOID
+DxgkReleaseNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter,
+    _In_ ULONG Node);
+
+VOID
+DxgkUseSegmentPower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter,
+    _Inout_ PDXGKRNL_NODE_POWER Power);
+
+VOID
+DxgkReleaseSegmentPower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter,
+    _Inout_ PDXGKRNL_NODE_POWER Power);
+
+ULONG
+DxgkHoldAllNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter);
+
+VOID
+DxgkReleaseHeldNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter,
+    _In_ ULONG Held);
+
+VOID
+DxgkInitializeSegmentPower(
+    _Out_ PDXGKRNL_NODE_POWER Power);
+
+VOID
+DxgkInitializeNodePower(
+    _Out_ PDXGKRNL_ADAPTER Adapter);
+
+VOID
+DxgkStartNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter);
+
+VOID
+DxgkStopNodePower(
+    _Inout_ PDXGKRNL_ADAPTER Adapter);
 
 #endif /* _DXGKRNL_PRIVATE_H_ */
 #include "keyedmutex.h"

@@ -189,6 +189,7 @@ int main(void)
         Ops[Index].OffsetInPages = Index * 4;
         Ops[Index].NumberOfPages = 3;
         Ops[Index].SourceMdl = &Mdl;
+        Ops[Index].SourceMemory = Commands;
     }
 
     for (Batch = FALSE; Batch <= TRUE; Batch++)

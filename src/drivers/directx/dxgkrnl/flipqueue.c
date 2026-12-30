@@ -240,7 +240,6 @@ DxgkpCatchUpFlips(
     return DxgkFlipQueueReport(CatchUp->Adapter, CatchUp->SourceId, 0, Args.FirstFreeFlipQueueLogEntryIndex, &CatchUp->PresentId);
 }
 
-/* Asks the driver for the flips it showed without an interrupt */
 BOOLEAN
 DxgkFlipQueueShown(
     _In_ PDXGKRNL_ADAPTER Adapter,

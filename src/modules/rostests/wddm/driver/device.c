@@ -11,17 +11,19 @@ ULONG InterfaceVersion = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
 ULONG DriverVersion = DXGKDDI_WDDMv1_3;
 ULONG DriverOptions;
 ULONG LinkCapabilities;
-/* What the driver says of its panel in the list of outputs */
 static ULONG PanelLength;
 static ULONG PanelAwareness;
 static ULONG PanelType;
 static ULONG PanelTechnology;
 static ULONG PanelAcpi;
 static ULONG PanelCalls;
-/* What the driver says of the features it offers */
 ULONG FeatureState = DXGK_FEATURE_SUPPORT_STABLE;
 static ULONG LinkInfo = TRUE;
 static ULONG DisplayCaps = 4;
+/* DXGK_IOMMU_CAPS: isolation and remapping */
+static ULONG IommuCaps = 5;
+/* The card reaches the first 2^VisibleBits bytes of memory */
+static ULONG VisibleBits = 47;
 
 #define HOTPLUG_IRQS    (TESTGPU_IRQ_HOTPLUG(0) | TESTGPU_IRQ_HOTPLUG(1))
 #define VBLANK_IRQS     (TESTGPU_IRQ_VBLANK(0) | TESTGPU_IRQ_VBLANK(1))
@@ -100,7 +102,9 @@ static NTSTATUS MapDevice(PWDDMGPU_DEVICE Device, PCM_RESOURCE_LIST Resources)
 {
     PCM_PARTIAL_RESOURCE_LIST List;
     PHYSICAL_ADDRESS Registers;
+    ULONGLONG Length, Window = 0;
     ULONG Index;
+    NTSTATUS Status;
 
     if (!Resources || Resources->Count == 0)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -109,18 +113,57 @@ static NTSTATUS MapDevice(PWDDMGPU_DEVICE Device, PCM_RESOURCE_LIST Resources)
     List = &Resources->List[0].PartialResourceList;
     for (Index = 0; Index < List->Count; Index++)
     {
-        if (List->PartialDescriptors[Index].Type != CmResourceTypeMemory)
+        PHYSICAL_ADDRESS Start;
+
+        if (List->PartialDescriptors[Index].Type != CmResourceTypeMemory &&
+            List->PartialDescriptors[Index].Type != CmResourceTypeMemoryLarge)
+        {
             continue;
-        if (List->PartialDescriptors[Index].u.Memory.Length == TESTGPU_REGISTER_SIZE)
-            Registers = List->PartialDescriptors[Index].u.Memory.Start;
-        else if (List->PartialDescriptors[Index].u.Memory.Length == TESTGPU_VRAM_SIZE)
-            Device->VramAddress = List->PartialDescriptors[Index].u.Memory.Start;
+        }
+        Length = RtlCmDecodeMemIoResource(&List->PartialDescriptors[Index], (PULONGLONG)&Start.QuadPart);
+        if (Length == TESTGPU_REGISTER_SIZE)
+        {
+            Registers = Start;
+        }
+        else if (Length >= TESTGPU_VRAM_SIZE)
+        {
+            Device->VramAddress = Start;
+            Window = Length;
+        }
     }
     if (Registers.QuadPart == 0 || Device->VramAddress.QuadPart == 0)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     Device->RegisterAddress = Registers;
-    return Device->Dxgk.DxgkCbMapMemory(Device->Dxgk.DeviceHandle, Registers, TESTGPU_REGISTER_SIZE, FALSE, FALSE,
-                                        MmNonCached, (PVOID *)&Device->Registers);
+    Status = Device->Dxgk.DxgkCbMapMemory(Device->Dxgk.DeviceHandle, Registers, TESTGPU_REGISTER_SIZE, FALSE, FALSE,
+                                          MmNonCached, (PVOID *)&Device->Registers);
+    if (NT_SUCCESS(Status))
+        GpuWrite(Device, TESTGPU_REG_WINDOW, (ULONG)(Window >> 20));
+    return Status;
+}
+
+static BOOLEAN NTAPI Synchronized(PVOID Context)
+{
+    *(PKIRQL)Context = KeGetCurrentIrql();
+    return TRUE;
+}
+
+/* Of twice as many messages as the card has, those that the driver can exclude */
+static VOID CountMessages(PWDDMGPU_DEVICE Device)
+{
+    ULONG Message, Found = 0;
+
+    for (Message = 0; Message < 2 * TESTGPU_MESSAGES; Message++)
+    {
+        BOOLEAN Result = FALSE;
+        KIRQL Irql = PASSIVE_LEVEL;
+
+        if (NT_SUCCESS(Device->Dxgk.DxgkCbSynchronizeExecution(Device->Dxgk.DeviceHandle, Synchronized, &Irql, Message, &Result)) &&
+            Result && Irql > DISPATCH_LEVEL)
+        {
+            Found |= 1u << Message;
+        }
+    }
+    GpuWrite(Device, TESTGPU_REG_SYNCHRONIZED, Found);
 }
 
 NTSTATUS APIENTRY GpuStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO DxgkStartInfo, PDXGK_INTERFACE DxgkInterface,
@@ -149,6 +192,8 @@ NTSTATUS APIENTRY GpuStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO D
         return TraceDone(Record, STATUS_DEVICE_CONFIGURATION_ERROR);
     }
     GpuWrite(Device, TESTGPU_REG_RESET, 1);
+    Device->Messages = GpuRead(Device, TESTGPU_REG_MESSAGES);
+    CountMessages(Device);
     TraceAttach(Device->Registers);
     if (DriverOptions & TESTGPU_OPTION_PANEL)
         GpuWrite(Device, TESTGPU_HEAD(TESTGPU_PANEL, TESTGPU_HEAD_CONNECTED), 1);
@@ -283,12 +328,13 @@ static VOID NotifyEngine(PWDDMGPU_DEVICE Device, ULONG Index, BOOLEAN Faulted)
 BOOLEAN APIENTRY GpuInterrupt(PVOID MiniportDeviceContext, ULONG MessageNumber)
 {
     PWDDMGPU_DEVICE Device = MiniportDeviceContext;
-    ULONG Pending, Index;
+    ULONG Pending, Index, Bits;
     BOOLEAN Ours = FALSE;
 
     if (!Device->Registers)
         return FALSE;
-    while ((Pending = GpuRead(Device, TESTGPU_REG_IRQ_STATUS) & ReadAcquire(&Device->InterruptEnable)) != 0)
+    Bits = Device->Messages && MessageNumber < Device->Messages ? TESTGPU_MESSAGE_BITS(MessageNumber) : TESTGPU_ALWAYS;
+    while ((Pending = GpuRead(Device, TESTGPU_REG_IRQ_STATUS) & ReadAcquire(&Device->InterruptEnable) & Bits) != 0)
     {
         if (!Ours)
             TRACE2(Interrupt, MessageNumber, Pending);
@@ -618,12 +664,14 @@ static NTSTATUS QueryDriverCaps(PWDDMGPU_DEVICE Device, PVOID Output, ULONG Size
         Caps.MemoryManagementCaps.VirtualAddressingSupported = 1;
         Caps.MemoryManagementCaps.GpuMmuSupported = 1;
     }
+    Caps.MemoryManagementCaps.MapAperture2Supported = (DriverOptions & TESTGPU_OPTION_IOMMU) != 0;
     if (DriverOptions & TESTGPU_OPTION_POINTER)
     {
         Caps.MaxPointerWidth = 64;
         Caps.MaxPointerHeight = 64;
         Caps.PointerCaps.Color = 1;
     }
+    Caps.SupportRuntimePowerManagement = (DriverOptions & TESTGPU_OPTION_POWER) != 0;
     Caps.GammaRampCaps.Gamma_Rgb256x3x16 = 1;
     Caps.SupportNonVGA = TRUE;
     Caps.SupportPerEngineTDR = (DriverOptions & TESTGPU_OPTION_ENGINE_TDR) != 0;
@@ -641,6 +689,79 @@ static NTSTATUS QueryDriverCaps(PWDDMGPU_DEVICE Device, PVOID Output, ULONG Size
     RtlZeroMemory(Output, Size);
     RtlCopyMemory(Output, &Caps, min(Size, sizeof(Caps)));
     return STATUS_SUCCESS;
+}
+
+static ULONG PowerComponents = TESTGPU_ALWAYS, PowerStates, PowerFlags, PowerSegment, PowerMemory = DXGK_POWER_COMPONENT_MEMORY;
+
+static NTSTATUS DescribePowerComponent(UINT Index, DXGK_POWER_RUNTIME_COMPONENT *Component)
+{
+    static const GUID Id = {0x6f1cf0a1, 0x2d53, 0x4c0b, {0x9d, 0x0e, 0x54, 0x47, 0x50, 0x55, 0x00, 0x00}};
+
+    if (Index > TESTGPU_POWER_D3)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Component, sizeof(*Component));
+    Component->StateCount = 2;
+    Component->Flags.Value = PowerFlags;
+    Component->States[0].NominalPower = 1000000;
+    Component->States[1].TransitionLatency = 1000;
+    Component->States[1].NominalPower = 1000;
+    Component->ComponentGuid = Id;
+    Component->ComponentGuid.Data4[7] = (UCHAR)Index;
+    Component->ComponentName[0] = (UCHAR)('0' + Index);
+    if (Index < TESTGPU_ENGINES)
+    {
+        Component->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
+        Component->ComponentMapping.EngineDesc.NodeIndex = Index;
+    }
+    else if (Index == TESTGPU_POWER_MEMORY)
+    {
+        Component->ComponentMapping.ComponentType = PowerMemory;
+        /* Windows 11 counts these from 0, unlike the segment identifiers of all other calls */
+        Component->ComponentMapping.MemoryDesc.SegmentID = PowerSegment;
+    }
+    else
+    {
+        Component->ComponentMapping.ComponentType = Index == TESTGPU_POWER_D3 ? DXGK_POWER_COMPONENT_D3_TRANSITION : DXGK_POWER_COMPONENT_OTHER;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY GpuSetPowerComponentFState(IN_CONST_HANDLE DriverContext, UINT ComponentIndex, UINT FState)
+{
+    PTESTGPU_TRACE_RECORD Record = TRACE2(SetPowerComponentFState, ComponentIndex, FState);
+
+    UNREFERENCED_PARAMETER(DriverContext);
+    return TraceDone(Record, STATUS_SUCCESS);
+}
+
+/* Windows 11 calls this, performance states or not, and does not check that the driver has it */
+NTSTATUS APIENTRY GpuSetPowerPState(IN_CONST_HANDLE DriverContext, UINT ComponentIndex, UINT RequestedComponentPState)
+{
+    PTESTGPU_TRACE_RECORD Record = TRACE2(SetPowerPState, ComponentIndex, RequestedComponentPState);
+
+    UNREFERENCED_PARAMETER(DriverContext);
+    return TraceDone(Record, STATUS_SUCCESS);
+}
+
+NTSTATUS APIENTRY GpuPowerRuntimeControlRequest(IN_CONST_HANDLE DriverContext, LPCGUID PowerControlCode, PVOID InBuffer, SIZE_T InBufferSize,
+                                                PVOID OutBuffer, SIZE_T OutBufferSize, PSIZE_T BytesReturned)
+{
+    PTESTGPU_TRACE_RECORD Record = TRACE3(PowerRuntimeControlRequest, PowerControlCode->Data1, InBufferSize, OutBufferSize);
+
+    UNREFERENCED_PARAMETER(DriverContext);
+    UNREFERENCED_PARAMETER(InBuffer);
+    UNREFERENCED_PARAMETER(OutBuffer);
+    if (BytesReturned)
+        *BytesReturned = 0;
+    return TraceDone(Record, STATUS_SUCCESS);
+}
+
+NTSTATUS APIENTRY GpuPowerRuntimeSetDeviceHandle(IN_CONST_HANDLE DriverContext, HANDLE PoFxDevice)
+{
+    PTESTGPU_TRACE_RECORD Record = TRACE1(PowerRuntimeSetDeviceHandle, PoFxDevice != NULL);
+
+    UNREFERENCED_PARAMETER(DriverContext);
+    return TraceDone(Record, STATUS_SUCCESS);
 }
 
 #define FILL_APERTURE(Descriptor) \
@@ -740,6 +861,30 @@ NTSTATUS APIENTRY GpuQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKAR
                 return TraceDone(Record, STATUS_NOT_SUPPORTED);
             return TraceDone(Record, GpuQueryFenceCaps(pQueryAdapterInfo->pOutputData, pQueryAdapterInfo->OutputDataSize));
 
+        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+            if (!(DriverOptions & TESTGPU_OPTION_POWER))
+                return TraceDone(Record, STATUS_NOT_SUPPORTED);
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(UINT))
+                return TraceDone(Record, STATUS_BUFFER_TOO_SMALL);
+            *(PUINT)pQueryAdapterInfo->pOutputData = min(PowerComponents, (DriverOptions & TESTGPU_OPTION_D3) ? TESTGPU_POWER_D3 + 1u : TESTGPU_POWER_OTHER + 1u);
+            return TraceDone(Record, STATUS_SUCCESS);
+
+        case DXGKQAITYPE_POWERCOMPONENTINFO:
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_POWER_RUNTIME_COMPONENT) || pQueryAdapterInfo->InputDataSize < sizeof(UINT))
+                return TraceDone(Record, STATUS_BUFFER_TOO_SMALL);
+            return TraceDone(Record, DescribePowerComponent(*(PUINT)pQueryAdapterInfo->pInputData, pQueryAdapterInfo->pOutputData));
+
+        /* Without performance states; Windows 11 starts no driver that has power components and fails this */
+        case DXGKQAITYPE_POWERCOMPONENTPSTATEINFO:
+            if (!(DriverOptions & TESTGPU_OPTION_POWER))
+                return TraceDone(Record, STATUS_NOT_SUPPORTED);
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_POWER_P_COMPONENT))
+                return TraceDone(Record, STATUS_BUFFER_TOO_SMALL);
+            RtlZeroMemory(pQueryAdapterInfo->pOutputData, sizeof(DXGK_POWER_P_COMPONENT));
+            ((DXGK_POWER_P_COMPONENT *)pQueryAdapterInfo->pOutputData)->StateCount = PowerStates;
+            ((DXGK_POWER_P_COMPONENT *)pQueryAdapterInfo->pOutputData)->States[0].OperatingFrequency = PowerStates ? 1000 : 0;
+            return TraceDone(Record, STATUS_SUCCESS);
+
         case DXGKQAITYPE_GPUMMUCAPS:
             if (!(DriverOptions & TESTGPU_OPTION_GPU_MMU))
                 return TraceDone(Record, STATUS_NOT_SUPPORTED);
@@ -803,9 +948,39 @@ NTSTATUS APIENTRY GpuQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKAR
             ((DXGK_WDDMDEVICECAPS *)pQueryAdapterInfo->pOutputData)->WDDMVersion = DriverVersion;
             return TraceDone(Record, STATUS_SUCCESS);
 
+        case DXGKQAITYPE_PHYSICAL_MEMORY_CAPS:
+            if (!(DriverOptions & TESTGPU_OPTION_IOMMU))
+                return TraceDone(Record, STATUS_NOT_SUPPORTED);
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_PHYSICAL_MEMORY_CAPS))
+                return TraceDone(Record, STATUS_BUFFER_TOO_SMALL);
+            ((DXGK_PHYSICAL_MEMORY_CAPS *)pQueryAdapterInfo->pOutputData)->HighestVisibleAddress.QuadPart = (1ll << VisibleBits) - 1;
+            return TraceDone(Record, STATUS_SUCCESS);
+
+        case DXGKQAITYPE_IOMMU_CAPS:
+            if (!(DriverOptions & TESTGPU_OPTION_IOMMU))
+                return TraceDone(Record, STATUS_NOT_SUPPORTED);
+            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_IOMMU_CAPS))
+                return TraceDone(Record, STATUS_BUFFER_TOO_SMALL);
+            ((DXGK_IOMMU_CAPS *)pQueryAdapterInfo->pOutputData)->Value = IommuCaps;
+            return TraceDone(Record, STATUS_SUCCESS);
+
         default:
             return TraceDone(Record, STATUS_NOT_SUPPORTED);
     }
+}
+
+static NTSTATUS APIENTRY GpuBeginExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_BEGINEXCLUSIVEACCESS pBeginExclusiveAccess)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pBeginExclusiveAccess);
+    return TraceDone(TRACE0(BeginExclusiveAccess), STATUS_SUCCESS);
+}
+
+static NTSTATUS APIENTRY GpuEndExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_ENDEXCLUSIVEACCESS pEndExclusiveAccess)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pEndExclusiveAccess);
+    return TraceDone(TRACE0(EndExclusiveAccess), STATUS_SUCCESS);
 }
 
 NTSTATUS APIENTRY GpuGetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdinalAndAdapterIndex,
@@ -1040,6 +1215,11 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     FeatureState = ReadOption(RegistryPath, L"FeatureState", FeatureState);
     LinkInfo = ReadOption(RegistryPath, L"LinkInfo", LinkInfo);
     LinkCapabilities = ReadOption(RegistryPath, L"LinkCapabilities", 0);
+    PowerComponents = ReadOption(RegistryPath, L"PowerComponents", PowerComponents);
+    PowerStates = ReadOption(RegistryPath, L"PowerStates", PowerStates);
+    PowerFlags = ReadOption(RegistryPath, L"PowerFlags", 0);
+    PowerSegment = ReadOption(RegistryPath, L"PowerSegment", PowerSegment);
+    PowerMemory = ReadOption(RegistryPath, L"PowerMemory", PowerMemory);
     PanelLength = ReadOption(RegistryPath, L"PanelLength", 0);
     PanelType = ReadOption(RegistryPath, L"PanelType", TypeIntegratedDisplay);
     PanelTechnology = ReadOption(RegistryPath, L"PanelTechnology", D3DKMDT_VOT_INTERNAL);
@@ -1055,6 +1235,13 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
         DriverVersion = max(DriverVersion, DXGKDDI_WDDMv2);
     if (DriverOptions & TESTGPU_OPTION_TIMINGS)
         DriverVersion = ReadOption(RegistryPath, L"DriverVersion", DXGKDDI_WDDMv2_2);
+    if (DriverOptions & TESTGPU_OPTION_IOMMU)
+    {
+        InterfaceVersion = ReadOption(RegistryPath, L"InterfaceVersion", DXGKDDI_INTERFACE_VERSION_WDDM3_0);
+        DriverVersion = ReadOption(RegistryPath, L"DriverVersion", DXGKDDI_WDDMv3_0);
+        IommuCaps = ReadOption(RegistryPath, L"IommuCaps", IommuCaps);
+        VisibleBits = min(ReadOption(RegistryPath, L"VisibleBits", VisibleBits), 62);
+    }
 
     RtlZeroMemory(&Data, sizeof(Data));
     Data.Version = InterfaceVersion;
@@ -1122,6 +1309,18 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     Data.DxgkDdiControlInterrupt3 = GpuControlInterrupt3;
     Data.DxgkDdiCalibrateGpuClock = GpuCalibrateGpuClock;
     Data.DxgkDdiSetStablePowerState = GpuSetStablePowerState;
+    if (DriverOptions & TESTGPU_OPTION_IOMMU)
+    {
+        Data.DxgkDdiBeginExclusiveAccess = GpuBeginExclusiveAccess;
+        Data.DxgkDdiEndExclusiveAccess = GpuEndExclusiveAccess;
+    }
+    if (DriverOptions & TESTGPU_OPTION_POWER)
+    {
+        Data.DxgkDdiSetPowerComponentFState = GpuSetPowerComponentFState;
+        Data.DxgkDdiSetPowerPState = GpuSetPowerPState;
+        Data.DxgkDdiPowerRuntimeControlRequest = GpuPowerRuntimeControlRequest;
+        Data.DxgkDdiPowerRuntimeSetDeviceHandle = GpuPowerRuntimeSetDeviceHandle;
+    }
     if (DriverOptions & TESTGPU_OPTION_GPU_MMU)
     {
         Data.DxgkDdiCreateProcess = GpuCreateProcess;

@@ -988,9 +988,9 @@ WddmBridgeSetCompositorSourceOwner(
                                &Packet, sizeof(Packet), NULL, 0);
 }
 
-/* Device 0 takes the source back */
-NTSTATUS
-WddmBridgeLendSource(
+static NTSTATUS
+WddmBridgeSendLoan(
+    _In_ ULONG Action,
     _In_ const LUID *AdapterLuid,
     _In_ ULONG VidPnSourceId,
     _In_ ULONGLONG Generation,
@@ -1003,13 +1003,43 @@ WddmBridgeLendSource(
     RtlZeroMemory(&Packet, sizeof(Packet));
     Packet.Size = sizeof(Packet);
     Packet.Version = RXGK_WDDM_PACKET_VERSION_1;
-    Packet.Action = Device != 0 ? RXGK_LENDSOURCE_LEND : RXGK_LENDSOURCE_TAKE_BACK;
+    Packet.Action = Action;
     Packet.VidPnSourceId = VidPnSourceId;
     Packet.AdapterLuidLowPart = AdapterLuid->LowPart;
     Packet.AdapterLuidHighPart = AdapterLuid->HighPart;
     Packet.Generation = Generation;
     Packet.Device = Device;
     return WddmBridgeSendIoctl(IOCTL_RXGK_LENDSOURCE, &Packet, sizeof(Packet), NULL, 0);
+}
+
+NTSTATUS
+WddmBridgeLendSource(
+    _In_ const LUID *AdapterLuid,
+    _In_ ULONG VidPnSourceId,
+    _In_ ULONGLONG Generation,
+    _In_ D3DKMT_HANDLE Device)
+{
+    return WddmBridgeSendLoan(Device != 0 ? RXGK_LENDSOURCE_LEND : RXGK_LENDSOURCE_TAKE_BACK, AdapterLuid, VidPnSourceId, Generation, Device);
+}
+
+NTSTATUS
+WddmBridgeTakeSource(
+    _In_ const LUID *AdapterLuid,
+    _In_ ULONG VidPnSourceId,
+    _In_ ULONGLONG Generation)
+{
+    return WddmBridgeSendLoan(RXGK_LENDSOURCE_TAKE, AdapterLuid, VidPnSourceId, Generation, 0);
+}
+
+NTSTATUS
+WddmBridgeShowSourceGamma(
+    _In_ const LUID *AdapterLuid,
+    _In_ ULONG VidPnSourceId,
+    _In_ ULONGLONG Generation,
+    _In_ D3DKMT_HANDLE Device)
+{
+    ASSERT(Device != 0);
+    return WddmBridgeSendLoan(RXGK_LENDSOURCE_SHOW_GAMMA, AdapterLuid, VidPnSourceId, Generation, Device);
 }
 
 NTSTATUS

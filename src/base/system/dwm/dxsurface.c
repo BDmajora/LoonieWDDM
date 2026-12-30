@@ -12,6 +12,7 @@
 #endif
 
 #include <windows.h>
+#include <assert.h>
 #include <d3dkmthk.h>
 #include <libernt/dwmframe.h>
 
@@ -107,6 +108,7 @@ static BOOL g_GetSharedResourceAdapterLuidResolved;
 static PFN_DWM_D3DKMT_OPENADAPTERFROMLUID g_OpenAdapterFromLuid;
 static BOOL g_OpenAdapterFromLuidResolved;
 static D3DKMT_HANDLE g_VBlankAdapter;
+static D3DKMT_HANDLE g_VBlankDevice;
 static D3DDDI_VIDEO_PRESENT_SOURCE_ID g_VBlankSource;
 static DWORD g_VBlankRetryTick;
 static BOOL g_VBlankFailed;
@@ -920,20 +922,27 @@ DwmDxCloseVBlankAdapter(void)
 
     if (g_VBlankAdapter == 0)
         return;
+    if (g_VBlankDevice != 0)
+    {
+        D3DKMT_DESTROYDEVICE Destroy = { g_VBlankDevice };
+
+        (void)D3DKMTDestroyDevice(&Destroy);
+        g_VBlankDevice = 0;
+    }
     RtlZeroMemory(&CloseAdapter, sizeof(CloseAdapter));
     CloseAdapter.hAdapter = g_VBlankAdapter;
     (void)D3DKMTCloseAdapter(&CloseAdapter);
     g_VBlankAdapter = 0;
 }
 
-BOOL
-DwmDxWaitForVBlank(void)
+static BOOL
+DwmDxOpenVBlankAdapter(void)
 {
-    D3DKMT_WAITFORVERTICALBLANKEVENT Wait;
     NTSTATUS Status;
 
     if (g_VBlankAdapter == 0)
     {
+        D3DKMT_CREATEDEVICE Create;
         D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME Open;
         MONITORINFOEXW Info;
         POINT Origin = {0, 0};
@@ -952,8 +961,89 @@ DwmDxWaitForVBlank(void)
             return FALSE;
         g_VBlankAdapter = Open.hAdapter;
         g_VBlankSource = Open.VidPnSourceId;
+        RtlZeroMemory(&Create, sizeof(Create));
+        Create.hAdapter = g_VBlankAdapter;
+        if (NT_SUCCESS(D3DKMTCreateDevice(&Create)))
+            g_VBlankDevice = Create.hDevice;
     }
+    return TRUE;
+}
 
+/* Tells win32k that a frame starts now and which vertical blank it is for */
+void
+DwmDxFrameBegin(LONGLONG Start, ULONGLONG Period)
+{
+    DWM_FRAME_RECORD Frame;
+    DWM_DCOMP_EXCHANGE Request;
+    ULONGLONG VBlank = Start;
+    NTSTATUS Status;
+
+    assert(Start > 0);
+    RtlZeroMemory(&Frame, sizeof(Frame));
+    if (DwmDxOpenVBlankAdapter())
+    {
+        D3DKMT_CURRENTDISPLAYMODE Mode;
+        D3DKMT_QUERYADAPTERINFO Query;
+        D3DKMT_GETDEVICESTATE State;
+        const D3DDDI_RATIONAL *Rate = &Mode.DisplayMode.RefreshRate;
+        LARGE_INTEGER Frequency;
+
+        RtlZeroMemory(&Mode, sizeof(Mode));
+        Mode.VidPnSourceId = g_VBlankSource;
+        RtlZeroMemory(&Query, sizeof(Query));
+        Query.hAdapter = g_VBlankAdapter;
+        Query.Type = KMTQAITYPE_CURRENTDISPLAYMODE;
+        Query.pPrivateDriverData = &Mode;
+        Query.PrivateDriverDataSize = sizeof(Mode);
+        Status = D3DKMTQueryAdapterInfo(&Query);
+        if (!NT_SUCCESS(Status))
+        {
+            DwmDxCloseVBlankAdapter();
+        }
+        else
+        {
+            if (Rate->Numerator > Rate->Denominator && Rate->Denominator != 0 && QueryPerformanceFrequency(&Frequency))
+                Period = Frequency.QuadPart * Rate->Denominator / Rate->Numerator;
+            RtlZeroMemory(&State, sizeof(State));
+            State.hDevice = g_VBlankDevice;
+            State.StateType = D3DKMT_DEVICESTATE_PRESENT_DWM;
+            State.PresentStateDWM.VidPnSourceId = g_VBlankSource;
+            if (g_VBlankDevice != 0 && NT_SUCCESS(D3DKMTGetDeviceState(&State)) &&
+                State.PresentStateDWM.PresentStatsDWM.SyncQPCTime.QuadPart > 0)
+            {
+                VBlank = State.PresentStateDWM.PresentStatsDWM.SyncQPCTime.QuadPart;
+                Frame.Refreshes = State.PresentStateDWM.PresentStatsDWM.SyncRefreshCount;
+            }
+        }
+    }
+    if (Period == 0)
+        return;
+    while (VBlank <= (ULONGLONG)Start)
+    {
+        ULONGLONG Passed = ((ULONGLONG)Start - VBlank) / Period + 1;
+
+        VBlank += Passed * Period;
+        Frame.Refreshes += (ULONG)Passed;
+    }
+    Frame.StartTime = Start;
+    Frame.TargetTime = VBlank;
+    Frame.Period = Period;
+    RtlZeroMemory(&Request, sizeof(Request));
+    Request.StructSize = sizeof(Request);
+    Request.Op = DWM_DCOMP_OP_FRAME_BEGIN;
+    Request.Buffer = (ULONG_PTR)&Frame;
+    Request.BufferBytes = sizeof(Frame);
+    (void)NtUserCallOneParam((DWORD_PTR)&Request, DWM_ROUTINE_DCOMP);
+}
+
+BOOL
+DwmDxWaitForVBlank(void)
+{
+    D3DKMT_WAITFORVERTICALBLANKEVENT Wait;
+    NTSTATUS Status;
+
+    if (!DwmDxOpenVBlankAdapter())
+        return FALSE;
     RtlZeroMemory(&Wait, sizeof(Wait));
     Wait.hAdapter = g_VBlankAdapter;
     Wait.VidPnSourceId = g_VBlankSource;

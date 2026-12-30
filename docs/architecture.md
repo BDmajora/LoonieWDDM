@@ -26,6 +26,9 @@ flowchart TD
 | Presents and flips | `dxgkrnl/present.c` |
 | Scheduling | `dxgkrnl/vidsch.c`, `context_order.c`, `dxgmms2/` |
 | Memory | `dxgkrnl/vidmm.c`, `gpuva.c`, `paging.c` |
+| Resizable BAR | `dxgkrnl/rebar_core.c`, `pci/rebar.c` |
+| Power of engines and memory | `dxgkrnl/nodepower.c`, `nodepower_core.c` |
+| Remapped addresses (IOMMU) | `dxgkrnl/remap.c`, `remap_core.c`, `iommu.c` |
 | Program interface | `dxgkrnl/d3dkmt.c`, `win32k/gdi/ntgdi/d3dkmt.c`, `wow64win/d3dkmt.c` for 32-bit programs |
 | Desktop connection | `win32k/drivers/wddm/`, `win32k/drivers/displays/cdd` |
 
@@ -44,6 +47,18 @@ flowchart TD
 ```
 
 Immediate flips in exclusive and lent mode are what a variable refresh rate monitor needs: the driver decides when the picture appears. Whether G-Sync, FreeSync or Adaptive-Sync then works is up to the vendor's driver and has not been tested on hardware.
+
+## From the card to memory
+
+```mermaid
+flowchart LR
+    CARD[Graphics card] -->|logical addresses| IOMMU[IOMMU, if the driver asks for remapping]
+    IOMMU --> MEM[System memory]
+    CPU[Processor] -->|BAR, resized to the whole card memory if possible| CARD
+    CARD -->|MSI-X| CPU
+```
+
+Without remapping the card uses physical addresses directly.
 
 ## Two monitors, one picture
 

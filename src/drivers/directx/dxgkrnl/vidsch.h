@@ -165,6 +165,8 @@ typedef struct _VIDSCH_DMA_PACKET
      * doubly-reported packet can neither double-charge nor double-credit.
      */
     volatile LONG64             ExecutionChargeStart;
+    /* The packet keeps its node powered until the node counts it as work */
+    volatile LONG               NodePowerCounted;
 
     /* Back-pointer to the submitting context (for priority). */
     PVOID                       Context;        /* PDXGKRNL_CONTEXT */
@@ -665,6 +667,9 @@ VidSchWaitForIdle(
  * packet, and both run at DISPATCH_LEVEL on the submission and completion
  * paths.
  */
+/* Waits while a monitor changes its power, which refuses calls for that time */
+BOOLEAN VidSchAcquireKmdCallPastMonitorPower(_In_ PDXGKRNL_ADAPTER Adapter);
+
 VOID VidSchAccountNodeDispatch(_Inout_ PVIDSCH_DMA_PACKET Packet);
 VOID VidSchAccountNodeRetire(_Inout_ PVIDSCH_DMA_PACKET Packet);
 

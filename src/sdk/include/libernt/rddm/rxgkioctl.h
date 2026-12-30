@@ -126,6 +126,8 @@
 #define RXGK_LENDSOURCE_PACKET_V1_SIZE           40U
 #define RXGK_LENDSOURCE_LEND                     1U
 #define RXGK_LENDSOURCE_TAKE_BACK                2U
+#define RXGK_LENDSOURCE_SHOW_GAMMA               3U
+#define RXGK_LENDSOURCE_TAKE                     4U
 #if (REACTOS_WDDM_TARGET_LEVEL >= 2000)
 #define RXGK_QUERYVIDPNEXCLUSIVEOWNERSHIP_PACKET_V1_SIZE 48U
 #endif
@@ -618,9 +620,7 @@ typedef struct _RXGK_SETCOMPOSITORSOURCEOWNER_PACKET
 } RXGK_SETCOMPOSITORSOURCEOWNER_PACKET,
  *PRXGK_SETCOMPOSITORSOURCEOWNER_PACKET;
 
-/* The compositor's source, named by the generation of its claim, lent to a
- * device of the calling process that flips to it until it is taken back.
- * Accepted only through the internal kernel bridge. */
+/* Lends the source of the claim with this generation to a device. Accepted only through the internal kernel bridge. */
 typedef struct _RXGK_LENDSOURCE_PACKET
 {
     ULONG       Size;

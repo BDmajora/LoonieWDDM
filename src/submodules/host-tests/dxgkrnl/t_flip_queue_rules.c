@@ -38,7 +38,6 @@ test_log(VOID)
     HOST_CHECK(DxgkFlipQueueCoreRead(&Log, 0, &PresentId, &Time) && PresentId == 0 && Time == 0);
     Show(&Log, 0, 1, 500);
     HOST_CHECK(DxgkFlipQueueCoreRead(&Log, 1, &PresentId, &Time) && PresentId == 1 && Time == 500);
-    /* Of three flips due at one blank the last is shown and the others are cancelled */
     Show(&Log, 1, 2, DXGK_HWFLIPQUEUE_TIMESTAMP_CANCELLED);
     Show(&Log, 2, 3, DXGK_HWFLIPQUEUE_TIMESTAMP_CANCELLED);
     Show(&Log, 3, 4, 600);

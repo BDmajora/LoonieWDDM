@@ -245,8 +245,7 @@ FORCEINLINE BOOLEAN DxgkHotPlugWorkCoreKeepsSourcePath(_In_ ULONG SourceId, _In_
     return SourceId >= 32 || (OffDesktopSources & (1UL << SourceId)) == 0;
 }
 
-/* The source whose picture the path made for SourceId shows, or MAXULONG when its output is switched off.
- * CloneOf is one above the source it clones, and LitSources has a bit for each source on the desktop that has a path */
+/* CloneOf is one above the source it clones; LitSources has a bit for each source on the desktop that has a path. */
 FORCEINLINE ULONG DxgkHotPlugWorkCoreShownSource(
     _In_ ULONG SourceId,
     _In_ ULONG OffDesktopSources,

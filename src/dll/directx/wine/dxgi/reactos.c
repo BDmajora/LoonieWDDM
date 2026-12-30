@@ -9,6 +9,9 @@
 #include <ntstatus.h>
 #include <d3dkmthk.h>
 #include <libernt/rddm/rxgkadvcolor.h>
+#include <dwmframe.h>
+
+DWORD_PTR NTAPI NtUserCallOneParam(DWORD_PTR Param, DWORD Routine);
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(status) ((NTSTATUS)(status) >= 0)
@@ -266,14 +269,6 @@ BOOL dxgi_wddm_gamma_supported(const WCHAR *device_name)
     return NT_SUCCESS(status) && caps.SupportGammaRamp;
 }
 
-static USHORT uint16_from_float(float f)
-{
-    f *= 65535.0f;
-    if (!(f > 0.0f)) f = 0.0f;
-    else if (f > 65535.0f) f = 65535.0f;
-    return (USHORT)(f + 0.5f);
-}
-
 void dxgi_reset_wddm_gamma(struct dxgi_output_gamma *gamma)
 {
     D3DKMT_DESTROYDEVICE destroy_device = {0};
@@ -293,17 +288,16 @@ void dxgi_reset_wddm_gamma(struct dxgi_output_gamma *gamma)
     gamma->kmt_device = gamma->kmt_adapter = 0;
 }
 
-/* The kernel shows the ramp of the device that owns the output. A composed swap chain owns none, so a device of its own shares it. */
-HRESULT dxgi_set_wddm_gamma(const WCHAR *device_name, struct dxgi_output_gamma *gamma, UINT owner_device)
+HRESULT dxgi_set_wddm_gamma(const WCHAR *device_name, struct dxgi_output_gamma *gamma, UINT owner_device,
+        HWND owner_window)
 {
     D3DKMT_VIDPNSOURCEOWNER_TYPE type = D3DKMT_VIDPNSOURCEOWNER_SHARED;
     D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open_adapter = {0};
     D3DKMT_SETVIDPNSOURCEOWNER set_owner = {0};
     D3DKMT_CREATEDEVICE create_device = {0};
     D3DKMT_SETGAMMARAMP set_ramp = {0};
-    D3DDDI_GAMMA_RAMP_RGB256x3x16 ramp;
+    DWM_DIRECT_OUTPUT show = {0};
     DXGI_GAMMA_CONTROL control;
-    unsigned int i;
     NTSTATUS status;
 
     if (!gamma->kmt_adapter)
@@ -313,47 +307,48 @@ HRESULT dxgi_set_wddm_gamma(const WCHAR *device_name, struct dxgi_output_gamma *
             return E_FAIL;
         gamma->kmt_adapter = open_adapter.hAdapter;
         gamma->source_id = open_adapter.VidPnSourceId;
+        gamma->adapter_luid = open_adapter.AdapterLuid;
     }
     if (!owner_device && !gamma->kmt_device)
     {
         create_device.hAdapter = gamma->kmt_adapter;
         if (!NT_SUCCESS(D3DKMTCreateDevice(&create_device)))
             return E_FAIL;
-        set_owner.hDevice = create_device.hDevice;
-        set_owner.pType = &type;
-        set_owner.pVidPnSourceId = &gamma->source_id;
-        set_owner.VidPnSourceCount = 1;
-        status = D3DKMTSetVidPnSourceOwner(&set_owner);
-        if (!NT_SUCCESS(status))
-            WARN("Failed to share output %s, status %#lx.\n", debugstr_w(device_name), status);
         gamma->kmt_device = create_device.hDevice;
     }
 
-    set_ramp.hDevice = owner_device ? owner_device : gamma->kmt_device;
-    set_ramp.VidPnSourceId = gamma->source_id;
-    if (dxgi_wddm_gamma_supported(device_name))
+    C_ASSERT(sizeof(control) == sizeof(D3DDDI_GAMMA_RAMP_DXGI_1));
+    control = gamma->control;
+    if (!dxgi_wddm_gamma_supported(device_name))
     {
-        for (i = 0; i < ARRAY_SIZE(ramp.Red); ++i)
-        {
-            ramp.Red[i] = uint16_from_float(gamma->control.GammaCurve[i].Red);
-            ramp.Green[i] = uint16_from_float(gamma->control.GammaCurve[i].Green);
-            ramp.Blue[i] = uint16_from_float(gamma->control.GammaCurve[i].Blue);
-        }
-        set_ramp.Type = D3DDDI_GAMMARAMP_RGB256x3x16;
-        set_ramp.pGammaRampRgb256x3x16 = &ramp;
-        set_ramp.Size = sizeof(ramp);
-    }
-    else
-    {
-        C_ASSERT(sizeof(control) == sizeof(D3DDDI_GAMMA_RAMP_DXGI_1));
-        control = gamma->control;
         control.Scale.Red = control.Scale.Green = control.Scale.Blue = 1.0f;
         control.Offset.Red = control.Offset.Green = control.Offset.Blue = 0.0f;
-        set_ramp.Type = D3DDDI_GAMMARAMP_DXGI_1;
-        set_ramp.pGammaRampDXGI1 = (D3DDDI_GAMMA_RAMP_DXGI_1 *)&control;
-        set_ramp.Size = sizeof(control);
     }
+    set_ramp.hDevice = owner_device ? owner_device : gamma->kmt_device;
+    set_ramp.VidPnSourceId = gamma->source_id;
+    set_ramp.Type = D3DDDI_GAMMARAMP_DXGI_1;
+    set_ramp.pGammaRampDXGI1 = (D3DDDI_GAMMA_RAMP_DXGI_1 *)&control;
+    set_ramp.Size = sizeof(control);
     status = D3DKMTSetGammaRamp(&set_ramp);
+
+    if (NT_SUCCESS(status) && !owner_device)
+    {
+        show.StructSize = sizeof(show);
+        show.Action = DWM_DIRECT_OUTPUT_SHOW_GAMMA;
+        show.Window = (ULONG_PTR)owner_window;
+        show.AdapterLuid = gamma->adapter_luid;
+        show.VidPnSourceId = gamma->source_id;
+        show.Device = gamma->kmt_device;
+        if (!owner_window || !NT_SUCCESS((NTSTATUS)NtUserCallOneParam((DWORD_PTR)&show, DWM_ROUTINE_DIRECTOUTPUT)))
+        {
+            set_owner.hDevice = gamma->kmt_device;
+            set_owner.pType = &type;
+            set_owner.pVidPnSourceId = &gamma->source_id;
+            set_owner.VidPnSourceCount = 1;
+            if (!NT_SUCCESS(D3DKMTSetVidPnSourceOwner(&set_owner)))
+                WARN("Output %s shows no gamma.\n", debugstr_w(device_name));
+        }
+    }
 
     switch (status)
     {
@@ -1068,3 +1063,35 @@ HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void)
 }
 
 #endif /* __LIBERNT__ */
+
+/* Shows what a swap chain presents on a composition surface. The chain keeps the private data as a mark. */
+HRESULT dxgi_swapchain_bind_composition_surface(IDXGISwapChain1 *swapchain, HANDLE handle)
+{
+    LIBERNT_DCOMP_SURFACE_TOKEN token = {0};
+    DWM_DCOMP_EXCHANGE request = {0};
+    UINT size = sizeof(token);
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = IDXGISwapChain1_GetPrivateData(swapchain, &GUID_LiberNTDCompSurfaceToken, &size, &token)))
+        return hr;
+    request.StructSize = sizeof(request);
+    request.Op = DWM_DCOMP_OP_SURFACE_BIND;
+    request.SurfaceToken = token.SurfaceToken;
+    request.Buffer = (ULONG_PTR)handle;
+    status = (NTSTATUS)NtUserCallOneParam((DWORD_PTR)&request, DWM_ROUTINE_DCOMP);
+    switch (status)
+    {
+        case STATUS_SUCCESS:
+            return IDXGISwapChain1_SetPrivateData(swapchain, &GUID_LiberNTDCompSurfaceToken, sizeof(token), &token);
+        case STATUS_INVALID_HANDLE:
+        case STATUS_OBJECT_TYPE_MISMATCH:
+            return E_HANDLE;
+        case STATUS_ACCESS_DENIED:
+            return E_ACCESSDENIED;
+        case STATUS_OBJECT_NAME_COLLISION:
+            return DXGI_ERROR_ALREADY_EXISTS;
+        default:
+            return HRESULT_FROM_NT(status);
+    }
+}

@@ -29,7 +29,6 @@ typedef struct _GPU
     const TESTGPU_TRACE *Trace;
 } GPU;
 
-/* The calls recorded after First, oldest first */
 typedef struct _CALLS
 {
     ULONG Count;
@@ -68,7 +67,6 @@ void GpuWrite(const GPU *Gpu, ULONG Register, ULONG Value);
 BOOL FindDevice(ULONG *Device);
 void SwitchDevice(ULONG Device, BOOL Enable);
 
-/* display.c */
 void Connect(const GPU *Gpu, ULONG Head);
 BOOL OpenHead(GPU *Gpu);
 void WaitForPicture(const GPU *Gpu, ULONG Head);
@@ -107,6 +105,7 @@ void QueueGate(CLIENT *Client);
 void QueueRaw(CLIENT *Client, ULONG Operation, ULONG64 Target, ULONG Length, ULONG Value);
 NTSTATUS Submit(CLIENT *Client);
 NTSTATUS WaitForIdle(CLIENT *Client);
+void RenderAndCheck(CLIENT *Client, const char *When);
 D3DKMT_DEVICEEXECUTION_STATE DeviceState(CLIENT *Client);
 
-#endif /* _GPU_H_ */
+#endif

@@ -19,6 +19,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <time.h>
@@ -26,11 +27,16 @@
 
 #include "../testgpu.h"
 
-#define CONFIG_SIZE         256
+_Static_assert(TESTGPU_MESSAGES == 4, "MessageFds starts with one -1 for each");
+
+#define CONFIG_SIZE         4096
+#define LEGACY_CONFIG_SIZE  256
+#define EXPRESS_OFFSET      0x70
 #define MSI_OFFSET          0x50
+#define MSIX_OFFSET         0xB0
 #define POWER_OFFSET        0x40
 #define MAX_MESSAGE         (1 << 20)
-#define MAX_MAPPINGS        256
+#define MAX_MAPPINGS        8192
 #define MAX_FDS             8
 #define NANOSECONDS         1000000000ull
 #define BLANK_LINES(Height) ((Height) / 20 + 1)
@@ -178,11 +184,19 @@ typedef struct
 } ENGINE;
 
 static uint8_t Config[CONFIG_SIZE];
+static uint32_t ConfigSize = LEGACY_CONFIG_SIZE;
+static uint64_t VramSize = TESTGPU_VRAM_SIZE;
 static uint8_t *Vram;
 static int VramFd = -1;
 static MAPPING Mappings[MAX_MAPPINGS];
+static const char *IommuSocket;
+static uint8_t *Ram;
+static uint64_t RamSize;
+static unsigned Remapped;
+static uint32_t Aperture[TESTGPU_APERTURE_SIZE / TESTGPU_PAGE_SIZE], ApertureIndex;
 static unsigned MappingCount;
-static int MsiFd = -1;
+static int MessageFds[TESTGPU_MESSAGES] = {-1, -1, -1, -1};
+static uint32_t Messages, Synchronized;
 static const char *CallName(uint32_t Call)
 {
     static const char *const Names[] =
@@ -197,7 +211,7 @@ static const char *CallName(uint32_t Call)
 }
 
 static uint32_t IrqStatus, IrqEnable, Scratch, Sequence, LogArgument[14];
-static uint32_t StopLeft = TESTGPU_ALWAYS, StopHeads = TESTGPU_ALWAYS;
+static uint32_t StopLeft = TESTGPU_ALWAYS, StopHeads = TESTGPU_ALWAYS, Window;
 static unsigned LogArguments;
 static HEAD Heads[TESTGPU_HEADS];
 static ENGINE Engines[TESTGPU_ENGINES];
@@ -236,21 +250,40 @@ static bool Consume(uint32_t *Count)
     return true;
 }
 
-static void SignalMsi(void)
+static uint32_t ConnectedMessages(void)
 {
-    uint64_t One = 1;
+    uint32_t Connected = 0;
+    unsigned Index;
 
-    if (MsiFd >= 0 && write(MsiFd, &One, sizeof(One)) != sizeof(One))
-        Trace("msi lost");
+    for (Index = 0; Index < TESTGPU_MESSAGES; Index++)
+        Connected |= (uint32_t)(MessageFds[Index] >= 0) << Index;
+    return Connected;
+}
+
+/* Bits that were pending and enabled already have had their message */
+static void SignalMessages(uint32_t Before)
+{
+    uint32_t Active = IrqStatus & IrqEnable, Bits;
+    uint64_t One = 1;
+    unsigned Index;
+
+    for (Index = 0; Index < (Messages ? Messages : 1); Index++)
+    {
+        Bits = Messages ? TESTGPU_MESSAGE_BITS(Index) : TESTGPU_ALWAYS;
+        if ((Active & Bits) && !(Before & Bits) && MessageFds[Index] >= 0 &&
+            write(MessageFds[Index], &One, sizeof(One)) != sizeof(One))
+        {
+            Trace("message %u lost", Index);
+        }
+    }
 }
 
 static void RaiseIrq(uint32_t Bits)
 {
-    bool Asserted = (IrqStatus & IrqEnable) != 0;
+    uint32_t Before = IrqStatus & IrqEnable;
 
     IrqStatus |= Bits;
-    if (!Asserted && (IrqStatus & IrqEnable) != 0)
-        SignalMsi();
+    SignalMessages(Before);
 }
 
 static void SetTimer(HEAD *Head)
@@ -423,7 +456,6 @@ static uint64_t MiddlePixel(const HEAD *Head)
     return Value;
 }
 
-/* Planes with another pixel size than the base plane are left out */
 static uint32_t ScreenCrc(const HEAD *Head)
 {
     const uint32_t Pixel = PixelSize(&Head->Scanned[0]);
@@ -466,7 +498,37 @@ static uint32_t ScreenCrc(const HEAD *Head)
     return Value;
 }
 
-static uint8_t *Resolve(uint64_t Address, uint64_t Length)
+/* TESTGPU_IOMMU=<socket> asks pciecard.c there what the IOMMU makes of each page */
+static bool Translate(uint64_t *Address, bool Write)
+{
+    static int Socket = -1;
+    struct sockaddr_un Name = {.sun_family = AF_UNIX};
+    uint64_t Data[2] = {*Address, Write};
+
+    if (Socket < 0)
+    {
+        strncpy(Name.sun_path, IommuSocket, sizeof(Name.sun_path) - 1);
+        Socket = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (Socket < 0 || connect(Socket, (struct sockaddr *)&Name, sizeof(Name)) != 0)
+        {
+            perror(IommuSocket);
+            exit(1);
+        }
+    }
+    if (send(Socket, Data, sizeof(Data), MSG_NOSIGNAL) != (ssize_t)sizeof(Data) ||
+        recv(Socket, Data, sizeof(Data), MSG_WAITALL) != (ssize_t)sizeof(Data))
+    {
+        return false;
+    }
+    if (Data[1] && *Address != Data[0] && Remapped++ < 64)
+        Trace("remapped %llx to %llx", (unsigned long long)*Address, (unsigned long long)Data[0]);
+    if (!Data[1])
+        Trace("iommu refuses %s %llx", Write ? "write" : "read", (unsigned long long)*Address);
+    *Address = Data[0];
+    return Data[1] != 0;
+}
+
+static uint8_t *Resolve(uint64_t Address, uint64_t Length, bool Write)
 {
     unsigned Index;
 
@@ -476,6 +538,25 @@ static uint8_t *Resolve(uint64_t Address, uint64_t Length)
         if (Address > TESTGPU_VRAM_SIZE || Length > TESTGPU_VRAM_SIZE - Address)
             return NULL;
         return Vram + Address;
+    }
+    if (Address & TESTGPU_ADDRESS_APERTURE)
+    {
+        Address &= ~TESTGPU_ADDRESS_APERTURE;
+        if (Address >= TESTGPU_APERTURE_SIZE || Length > TESTGPU_PAGE_SIZE - Address % TESTGPU_PAGE_SIZE ||
+            Aperture[Address / TESTGPU_PAGE_SIZE] == 0)
+        {
+            return NULL;
+        }
+        Address = (uint64_t)Aperture[Address / TESTGPU_PAGE_SIZE] * TESTGPU_PAGE_SIZE + Address % TESTGPU_PAGE_SIZE;
+    }
+    if (IommuSocket)
+    {
+        if (Length > TESTGPU_PAGE_SIZE - Address % TESTGPU_PAGE_SIZE || !Translate(&Address, Write))
+            return NULL;
+        /* A q35 machine has at most the first 2 GB of its memory below 4 GB */
+        if (Address >= 1ull << 32)
+            Address -= (1ull << 32) - (RamSize < 1ull << 31 ? RamSize : 1ull << 31);
+        return Ram && Address < RamSize ? Ram + Address : NULL;
     }
     for (Index = 0; Index < MappingCount; Index++)
     {
@@ -519,7 +600,7 @@ static uint64_t WalkTables(uint64_t Root, uint64_t Address)
         return 0;
     for (Level = TESTGPU_TABLE_LEVELS; Level-- > 0;)
     {
-        Table = Resolve(Entry & TESTGPU_ENTRY_ADDRESS, TESTGPU_PAGE_SIZE);
+        Table = Resolve(Entry & TESTGPU_ENTRY_ADDRESS, TESTGPU_PAGE_SIZE, false);
         if (!Table)
             return 0;
         memcpy(&Entry, Table + (Address >> (TESTGPU_PAGE_SHIFT + Level * TESTGPU_TABLE_BITS)) % TESTGPU_TABLE_ENTRIES * sizeof(Entry),
@@ -532,7 +613,6 @@ static uint64_t WalkTables(uint64_t Root, uint64_t Address)
     return Entry;
 }
 
-/* Returns the memory behind Address and shortens Length to what is contiguous there */
 static uint8_t *Access(ENGINE *Engine, uint64_t Root, uint64_t Address, uint32_t *Length, bool Write)
 {
     static uint8_t Zeroes[TESTGPU_PAGE_SIZE], Discarded[TESTGPU_PAGE_SIZE];
@@ -543,7 +623,9 @@ static uint8_t *Access(ENGINE *Engine, uint64_t Root, uint64_t Address, uint32_t
 
     if (Root == 0)
     {
-        Memory = Resolve(Address, *Length);
+        if ((IommuSocket || (Address & TESTGPU_ADDRESS_APERTURE)) && *Length > TESTGPU_PAGE_SIZE - Offset)
+            *Length = TESTGPU_PAGE_SIZE - Offset;
+        Memory = Resolve(Address, *Length, Write);
         if (!Memory)
             EngineFault(Engine, Address, TESTGPU_FAULT_ADDRESS);
         return Memory;
@@ -571,7 +653,7 @@ static uint8_t *Access(ENGINE *Engine, uint64_t Root, uint64_t Address, uint32_t
         EngineFault(Engine, Address, TESTGPU_FAULT_READ_ONLY);
         return NULL;
     }
-    Memory = Resolve(Cached->Entry & TESTGPU_ENTRY_ADDRESS, TESTGPU_PAGE_SIZE);
+    Memory = Resolve(Cached->Entry & TESTGPU_ENTRY_ADDRESS, TESTGPU_PAGE_SIZE, Write);
     if (!Memory)
     {
         EngineFault(Engine, Address, TESTGPU_FAULT_ADDRESS);
@@ -949,6 +1031,11 @@ static uint32_t ReadRegister(uint32_t Register)
         case TESTGPU_REG_IRQ_ENABLE: return IrqEnable;
         case TESTGPU_REG_SEQUENCE: return Sequence;
         case TESTGPU_REG_STOP_LEFT: return StopLeft;
+        case TESTGPU_REG_BOARD_MEMORY: return (uint32_t)(VramSize >> 20);
+        case TESTGPU_REG_WINDOW: return Window;
+        case TESTGPU_REG_MESSAGES: return Messages;
+        case TESTGPU_REG_CONNECTED: return ConnectedMessages();
+        case TESTGPU_REG_SYNCHRONIZED: return Synchronized;
         case TESTGPU_REG_STOP_HEADS: return StopHeads;
         case TESTGPU_REG_LOG: return getenv("TESTGPU_LOG") && atoi(getenv("TESTGPU_LOG"));
     }
@@ -1082,18 +1169,23 @@ static void WriteRegister(uint32_t Register, uint32_t Value)
     switch (Register)
     {
         case TESTGPU_REG_SCRATCH: Scratch = Value; break;
+        case TESTGPU_REG_WINDOW: Window = Value; break;
+        case TESTGPU_REG_SYNCHRONIZED: Synchronized = Value; break;
         case TESTGPU_REG_RESET: ResetDevice(); break;
         case TESTGPU_REG_IRQ_STATUS:
             IrqStatus &= ~Value;
-            if (IrqStatus & IrqEnable)
-                SignalMsi();
+            SignalMessages(Messages ? ~Value : 0);
             break;
         case TESTGPU_REG_IRQ_ENABLE:
             IrqEnable = Value;
-            if (IrqStatus & IrqEnable)
-                SignalMsi();
+            SignalMessages(0);
             break;
         case TESTGPU_REG_IRQ_RAISE: RaiseIrq(Value); break;
+        case TESTGPU_REG_APERTURE_INDEX: ApertureIndex = Value; break;
+        case TESTGPU_REG_APERTURE_PAGE:
+            if (ApertureIndex < sizeof(Aperture) / sizeof(Aperture[0]))
+                Aperture[ApertureIndex++] = Value;
+            break;
         case TESTGPU_REG_MARK: Trace("mark %u", Value); break;
         case TESTGPU_REG_LOG_ARGUMENT:
             if (LogArguments < sizeof(LogArgument) / sizeof(LogArgument[0]))
@@ -1120,11 +1212,11 @@ static bool RegionRead(uint32_t Region, uint64_t Offset, uint32_t Count, uint8_t
     memset(Data, 0, Count);
     if (Region == VFIO_PCI_CONFIG_REGION_INDEX)
     {
-        if (Offset < CONFIG_SIZE && Count <= CONFIG_SIZE - Offset)
+        if (Offset < ConfigSize && Count <= ConfigSize - Offset)
             memcpy(Data, Config + Offset, Count);
         return true;
     }
-    if (Region == TESTGPU_VRAM_BAR && Offset < TESTGPU_VRAM_SIZE && Count <= TESTGPU_VRAM_SIZE - Offset)
+    if (Region == TESTGPU_VRAM_BAR && Offset < VramSize && Count <= VramSize - Offset)
     {
         memcpy(Data, Vram + Offset, Count);
         return true;
@@ -1148,19 +1240,19 @@ static bool RegionWrite(uint32_t Region, uint64_t Offset, uint32_t Count, const 
 
     if (Region == VFIO_PCI_CONFIG_REGION_INDEX)
     {
-        for (Position = 0; Position < Count && Offset + Position < CONFIG_SIZE; Position++)
+        for (Position = 0; Position < Count && Offset + Position < ConfigSize; Position++)
         {
             uint64_t Byte = Offset + Position;
 
             if (Byte == 4 || Byte == 5 || Byte == 0x3C || (Byte >= MSI_OFFSET + 2 && Byte < MSI_OFFSET + 14) ||
-                Byte == POWER_OFFSET + 4)
+                Byte == POWER_OFFSET + 4 || (Messages && Byte == MSIX_OFFSET + 3))
             {
                 Config[Byte] = Data[Position];
             }
         }
         return true;
     }
-    if (Region == TESTGPU_VRAM_BAR && Offset < TESTGPU_VRAM_SIZE && Count <= TESTGPU_VRAM_SIZE - Offset)
+    if (Region == TESTGPU_VRAM_BAR && Offset < VramSize && Count <= VramSize - Offset)
     {
         memcpy(Vram + Offset, Data, Count);
         return true;
@@ -1233,7 +1325,20 @@ static int MapMemory(const DMA_MAP *Map, int Fd)
     Mapping->Address = Map->Address;
     Mapping->Size = Map->Size;
     Mapping->Memory = NULL;
-    if (Fd >= 0)
+    if (Fd >= 0 && IommuSocket)
+    {
+        struct stat Status;
+
+        if (!Ram && fstat(Fd, &Status) == 0 && Status.st_size >= 1 << 28)
+        {
+            Ram = mmap(NULL, (size_t)Status.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, Fd, 0);
+            if (Ram == MAP_FAILED)
+                Ram = NULL;
+            else
+                RamSize = (uint64_t)Status.st_size;
+        }
+    }
+    else if (Fd >= 0)
     {
         Mapping->Memory = mmap(NULL, Map->Size, Protection, MAP_SHARED, Fd, (off_t)Map->Offset);
         if (Mapping->Memory == MAP_FAILED)
@@ -1243,6 +1348,9 @@ static int MapMemory(const DMA_MAP *Map, int Fd)
     {
         Trace("memory %llx is not shared with the device", (unsigned long long)Map->Address);
     }
+    if (getenv("TESTGPU_LOG_DMA"))
+        Trace("dma map %llx + %llx at %llx access %u", (unsigned long long)Map->Address, (unsigned long long)Map->Size,
+              (unsigned long long)Map->Offset, Map->Flags);
     MappingCount++;
     return 0;
 }
@@ -1251,6 +1359,8 @@ static int UnmapMemory(const DMA_UNMAP *Unmap)
 {
     unsigned Index;
 
+    if (getenv("TESTGPU_LOG_DMA"))
+        Trace("dma unmap %llx + %llx", (unsigned long long)Unmap->Address, (unsigned long long)Unmap->Size);
     for (Index = 0; Index < MappingCount; Index++)
     {
         if (Mappings[Index].Address != Unmap->Address || Mappings[Index].Size != Unmap->Size)
@@ -1300,9 +1410,9 @@ static void HandleRegionInfo(int Socket, const MESSAGE_HEADER *Header, const uin
     if (Info.index == TESTGPU_REGISTER_BAR)
         Info.size = TESTGPU_REGISTER_SIZE;
     else if (Info.index == TESTGPU_VRAM_BAR)
-        Info.size = TESTGPU_VRAM_SIZE;
+        Info.size = VramSize;
     else if (Info.index == VFIO_PCI_CONFIG_REGION_INDEX)
-        Info.size = CONFIG_SIZE;
+        Info.size = ConfigSize;
     if (Info.size)
         Info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
     if (Info.index == TESTGPU_VRAM_BAR)
@@ -1313,35 +1423,42 @@ static void HandleRegionInfo(int Socket, const MESSAGE_HEADER *Header, const uin
     Reply(Socket, Header, &Info, sizeof(Info), 0, Fd);
 }
 
+static void CloseMessages(uint32_t First, uint32_t Count)
+{
+    for (; Count != 0 && First < TESTGPU_MESSAGES; First++, Count--)
+    {
+        if (MessageFds[First] >= 0)
+            close(MessageFds[First]);
+        MessageFds[First] = -1;
+    }
+}
+
 static void HandleSetIrqs(int Socket, const MESSAGE_HEADER *Header, const uint8_t *Payload, int *Fds, unsigned FdCount)
 {
     struct vfio_irq_set Set;
+    unsigned Index;
 
     memcpy(&Set, Payload, sizeof(Set));
-    if (Set.index == VFIO_PCI_MSI_IRQ_INDEX && (Set.flags & VFIO_IRQ_SET_ACTION_TRIGGER))
+    if (Set.index == (Messages ? VFIO_PCI_MSIX_IRQ_INDEX : VFIO_PCI_MSI_IRQ_INDEX) && (Set.flags & VFIO_IRQ_SET_ACTION_TRIGGER))
     {
         if (Set.flags & VFIO_IRQ_SET_DATA_EVENTFD)
         {
-            if (MsiFd >= 0)
-                close(MsiFd);
-            MsiFd = -1;
-            if (FdCount != 0)
+            CloseMessages(Set.start, Set.count);
+            for (Index = 0; Index < FdCount && Set.start < TESTGPU_MESSAGES && Index < TESTGPU_MESSAGES - Set.start; Index++)
             {
-                MsiFd = Fds[0];
-                Fds[0] = -1;
+                MessageFds[Set.start + Index] = Fds[Index];
+                Fds[Index] = -1;
             }
         }
         else if (Set.count == 0)
         {
-            if (MsiFd >= 0)
-                close(MsiFd);
-            MsiFd = -1;
+            CloseMessages(0, TESTGPU_MESSAGES);
         }
         else
         {
-            SignalMsi();
+            SignalMessages(0);
         }
-        Trace("msi %s", MsiFd >= 0 ? "on" : "off");
+        Trace("messages %x", ConnectedMessages());
     }
     Reply(Socket, Header, NULL, 0, 0, -1);
 }
@@ -1489,7 +1606,7 @@ static bool HandleMessage(int Socket)
 
             memcpy(&Info, Payload, sizeof(Info));
             Info.argsz = sizeof(Info);
-            Info.count = Info.index == VFIO_PCI_MSI_IRQ_INDEX ? 1 : 0;
+            Info.count = Info.index == VFIO_PCI_MSI_IRQ_INDEX ? 1 : Info.index == VFIO_PCI_MSIX_IRQ_INDEX ? Messages : 0;
             Info.flags = Info.count ? VFIO_IRQ_INFO_EVENTFD : 0;
             Reply(Socket, &Header, &Info, sizeof(Info), 0, -1);
             break;
@@ -1571,6 +1688,27 @@ static void InitializeConfig(void)
     Put16(POWER_OFFSET + 2, 0x0003);
     Config[MSI_OFFSET] = 0x05;
     Put16(MSI_OFFSET + 2, 0x0080);
+    if (ConfigSize != CONFIG_SIZE)
+        return;
+    Config[MSI_OFFSET + 1] = EXPRESS_OFFSET;
+    if (Messages)
+    {
+        uint32_t Table = TESTGPU_MESSAGE_TABLE | TESTGPU_REGISTER_BAR, Pending = TESTGPU_MESSAGE_PENDING | TESTGPU_REGISTER_BAR;
+
+        Config[EXPRESS_OFFSET + 1] = MSIX_OFFSET;
+        Config[MSIX_OFFSET] = 0x11;
+        Put16(MSIX_OFFSET + 2, (uint16_t)(Messages - 1));
+        memcpy(Config + MSIX_OFFSET + 4, &Table, 4);
+        memcpy(Config + MSIX_OFFSET + 8, &Pending, 4);
+    }
+    Config[EXPRESS_OFFSET] = 0x10;
+    Put16(EXPRESS_OFFSET + 0x02, 0x0002);
+    Put16(EXPRESS_OFFSET + 0x04, 0x8001);
+    Put16(EXPRESS_OFFSET + 0x06, 0x1000);
+    Put16(EXPRESS_OFFSET + 0x0C, 0x0104);
+    Put16(EXPRESS_OFFSET + 0x12, 0x0104);
+    Put16(EXPRESS_OFFSET + 0x2C, 0x001E);
+    Put16(EXPRESS_OFFSET + 0x30, 0x0004);
 }
 
 static void Disconnect(void)
@@ -1581,9 +1719,7 @@ static void Disconnect(void)
         if (Mappings[MappingCount].Memory)
             munmap(Mappings[MappingCount].Memory, Mappings[MappingCount].Size);
     }
-    if (MsiFd >= 0)
-        close(MsiFd);
-    MsiFd = -1;
+    CloseMessages(0, TESTGPU_MESSAGES);
 }
 
 static void Serve(int Socket)
@@ -1644,13 +1780,28 @@ int main(int Count, char **Arguments)
         setvbuf(TraceFile, NULL, _IOLBF, 0);
     }
     Started = Now();
+    IommuSocket = getenv("TESTGPU_IOMMU");
+    /* TESTGPU_EXPRESS=<megabytes> makes the device a PCI Express endpoint with that much video memory, for pciecard.c */
+    if (getenv("TESTGPU_EXPRESS"))
+    {
+        ConfigSize = CONFIG_SIZE;
+        VramSize = strtoull(getenv("TESTGPU_EXPRESS"), NULL, 0) << 20;
+        if (VramSize < TESTGPU_VRAM_SIZE || (VramSize & (VramSize - 1)))
+        {
+            fprintf(stderr, "TESTGPU_EXPRESS is not a power of two of at least %u\n", TESTGPU_VRAM_SIZE >> 20);
+            return 1;
+        }
+        /* TESTGPU_MESSAGES=1 adds MSI-X, with a message for each engine */
+        if (getenv("TESTGPU_MESSAGES"))
+            Messages = TESTGPU_MESSAGES;
+    }
     VramFd = memfd_create("testgpu-vram", MFD_CLOEXEC);
-    if (VramFd < 0 || ftruncate(VramFd, TESTGPU_VRAM_SIZE) != 0)
+    if (VramFd < 0 || ftruncate(VramFd, (off_t)VramSize) != 0)
     {
         perror("video memory");
         return 1;
     }
-    Vram = mmap(NULL, TESTGPU_VRAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, VramFd, 0);
+    Vram = mmap(NULL, VramSize, PROT_READ | PROT_WRITE, MAP_SHARED, VramFd, 0);
     if (Vram == MAP_FAILED)
     {
         perror("video memory");

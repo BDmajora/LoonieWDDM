@@ -28,7 +28,6 @@ typedef struct _HW_CLIENT
         ULONG Size;
         D3DGPU_VIRTUAL_ADDRESS Address;
     } Memory[HW_ALLOCATIONS];
-    /* One page of commands for each submission that can be in flight */
     D3DKMT_HANDLE CommandMemory;
     D3DGPU_VIRTUAL_ADDRESS CommandAddress;
     BYTE *CommandPages;

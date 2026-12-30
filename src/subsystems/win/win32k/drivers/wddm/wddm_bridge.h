@@ -103,8 +103,26 @@ WddmBridgeSetCompositorSourceOwner(
     _In_ ULONG Height,
     _In_ BOOLEAN Claim);
 
+/* Whether another desktop is shown than the one of the calling thread */
+BOOLEAN
+WddmBridgeDesktopHidden(VOID);
+
+/* Ends the exclusive ownership of an application over a source of the compositor. The driver may wait for its frames. */
+NTSTATUS
+WddmBridgeTakeSource(
+    _In_ const LUID *AdapterLuid,
+    _In_ ULONG VidPnSourceId,
+    _In_ ULONGLONG Generation);
+
 NTSTATUS
 WddmBridgeLendSource(
+    _In_ const LUID *AdapterLuid,
+    _In_ ULONG VidPnSourceId,
+    _In_ ULONGLONG Generation,
+    _In_ D3DKMT_HANDLE Device);
+
+NTSTATUS
+WddmBridgeShowSourceGamma(
     _In_ const LUID *AdapterLuid,
     _In_ ULONG VidPnSourceId,
     _In_ ULONGLONG Generation,

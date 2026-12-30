@@ -9,6 +9,7 @@
 #include "drivers/directx/dxgkrnl/gpuva.c"
 #undef DxgkGpuVaFlushPageTableUpdates
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 #define LEVELS 4
 #define INDEX_BITS 9

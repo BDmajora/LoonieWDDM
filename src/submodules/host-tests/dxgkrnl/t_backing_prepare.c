@@ -7,6 +7,7 @@
 
 #include "drivers/directx/dxgkrnl/vidmm.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 #define SIZE 8192
 

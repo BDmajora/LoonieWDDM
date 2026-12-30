@@ -31,6 +31,8 @@ static SRWLOCK TimingLock = SRWLOCK_INIT;
 static DWMP_DISPLAY *TimingDisplay;
 static LONGLONG TimingVBlank;
 static ULONGLONG TimingRefreshes;
+static ULONGLONG TimingFrame;
+static ULONGLONG TimingConfirmedRefresh;
 
 static void
 DwmpReleaseDisplay(DWMP_DISPLAY *Display)
@@ -105,15 +107,16 @@ DwmpLastVBlank(LONGLONG *VBlank, ULONGLONG *Refreshes)
     *Refreshes = 0;
     ZeroMemory(&State, sizeof(State));
     State.hDevice = TimingDisplay->Device;
-    State.StateType = D3DKMT_DEVICESTATE_PRESENT;
-    State.PresentState.VidPnSourceId = TimingDisplay->Source;
+    /* The other statistics belong to the last present of the device, which presents nothing */
+    State.StateType = D3DKMT_DEVICESTATE_PRESENT_DWM;
+    State.PresentStateDWM.VidPnSourceId = TimingDisplay->Source;
     if (D3DKMTGetDeviceState(&State) < 0)
     {
         DwmpCloseDisplay();
         return;
     }
-    *VBlank = State.PresentState.PresentStats.SyncQPCTime.QuadPart;
-    *Refreshes = State.PresentState.PresentStats.SyncRefreshCount;
+    *VBlank = State.PresentStateDWM.PresentStatsDWM.SyncQPCTime.QuadPart;
+    *Refreshes = State.PresentStateDWM.PresentStatsDWM.SyncRefreshCount;
 }
 
 static LONGLONG
@@ -239,7 +242,6 @@ DwmGetCompositionTimingInfo(HWND Window, DWM_TIMING_INFO *Info)
     }
     QueryPerformanceFrequency(&Frequency);
 
-    /* TODO: the composition and frame counters stay 0 */
     ZeroMemory(Info, sizeof(*Info));
     Info->cbSize = sizeof(*Info);
     Info->rateRefresh.uiNumerator = Info->rateCompose.uiNumerator = WholeRate;
@@ -253,6 +255,18 @@ DwmGetCompositionTimingInfo(HWND Window, DWM_TIMING_INFO *Info)
     DwmpAdvanceTiming(Now.QuadPart, Info->qpcRefreshPeriod, VBlank, Refreshes);
     Info->qpcVBlank = TimingVBlank;
     Info->cRefresh = TimingRefreshes;
+    /* Windows 11 counts one frame of the process for each query */
+    Info->cFrame = ++TimingFrame;
+    Info->cRefreshFrame = TimingRefreshes != 0 ? TimingRefreshes - 1 : 0;
+    Info->cFrameConfirmed = TimingFrame - 1;
+    Info->cRefreshConfirmed = TimingConfirmedRefresh;
+    TimingConfirmedRefresh = Info->cRefreshFrame;
     ReleaseSRWLockExclusive(&TimingLock);
+    Info->qpcCompose = Info->qpcVBlank;
+    Info->cDXRefresh = (UINT)Info->cRefresh;
+    Info->cFrameSubmitted = Info->cFrame;
+    Info->cDXPresent = Info->cDXPresentSubmitted = (UINT)Info->cFrame;
+    Info->cDXPresentConfirmed = (UINT)Info->cFrameConfirmed;
+    Info->cFramesOutstanding = 1;
     return S_OK;
 }

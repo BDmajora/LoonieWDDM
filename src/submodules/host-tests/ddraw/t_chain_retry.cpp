@@ -12,7 +12,6 @@ static unsigned checks, failures;
 #define HOST_CHECK_MSG(e, ...) do { ++checks; if (!(e)) { ++failures; fprintf(stderr, "%s:%d: ", __FILE__, __LINE__); \
     fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
-/* Pictures that are copied before the chain is tried again */
 static unsigned Copied(DDrawChainRetry &Retry)
 {
     unsigned Count = 0;

@@ -1807,15 +1807,13 @@ static const GUID DxgkpWddmFeatureInterfaceGuid =
     { 0x89, 0x49, 0xa1, 0x13, 0x82, 0x32, 0xe7, 0x59 }
 };
 
-/* The headers don't name these, Windows 11 knows their numbers.
- * TODO: INFO_NEEDED: what the ones Windows 11 enables stand for, and number 49, which it asks the driver for */
+/* TODO: INFO_NEEDED: what the numbers Windows 11 enables without a name in the headers stand for, and number 49 */
 static VOID
 DxgkpDescribeUnnamedFeature(
     _In_ DXGK_FEATURE_ID FeatureId,
     _Inout_ PDXGKP_FEATURE_DESCRIPTOR Descriptor)
 {
     const ULONG Index = (ULONG)FeatureId & DXGK_FEATURE_ID_MASK;
-    /* How many features each category has, and the first that needs no adapter */
     static const UCHAR Counts[] = { 50, 10, 3, 19 }, Global[] = { 50, 0, 2, 18 };
     const ULONG Category = (ULONG)FeatureId >> DXGK_FEATURE_ID_CATEGORY_SHIFT;
 
@@ -15152,16 +15150,16 @@ DxgkpDispatchBufferedIoctlWorker(
             Packet = (const RXGK_LENDSOURCE_PACKET *)SystemBuffer;
             if (Packet->Size != sizeof(*Packet) ||
                 Packet->Version != RXGK_WDDM_PACKET_VERSION_1 ||
-                (Packet->Action != RXGK_LENDSOURCE_LEND && Packet->Action != RXGK_LENDSOURCE_TAKE_BACK) ||
+                Packet->Action < RXGK_LENDSOURCE_LEND || Packet->Action > RXGK_LENDSOURCE_TAKE ||
                 Packet->VidPnSourceId >= DXGKP_MAX_SOURCES ||
                 (Packet->AdapterLuidLowPart == 0 && Packet->AdapterLuidHighPart == 0) ||
                 Packet->Generation == 0 || Packet->Reserved != 0 ||
-                (Packet->Device == 0) != (Packet->Action == RXGK_LENDSOURCE_TAKE_BACK))
+                (Packet->Device == 0) != (Packet->Action == RXGK_LENDSOURCE_TAKE_BACK || Packet->Action == RXGK_LENDSOURCE_TAKE))
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            return DxgkpLendSource(Packet);
+            return Packet->Action == RXGK_LENDSOURCE_TAKE ? DxgkpTakeSource(Packet) : DxgkpLendSource(Packet);
         }
 
 #if (REACTOS_WDDM_TARGET_LEVEL >= 2000)

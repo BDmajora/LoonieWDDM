@@ -1154,7 +1154,6 @@ UserStoreModeOfClones(
     }
 }
 
-/* Whether the adapter of both displays can show the first one on the monitor of the second as well */
 static BOOL
 UserAdapterClones(
     _In_ PGRAPHICS_DEVICE pgdShown,
@@ -2185,7 +2184,7 @@ typedef struct _STORED_DISPLAY
 {
     PGRAPHICS_DEVICE pGraphicsDevice;
     BOOL bAttach;
-    PGRAPHICS_DEVICE pgdShown;      /* The display whose picture the monitor of this one, which is off the desktop, shows */
+    PGRAPHICS_DEVICE pgdShown;
     ULONG ulShownSource;
     DEVMODEW dm;
 } STORED_DISPLAY;
@@ -2229,8 +2228,7 @@ UserStoredDuplicate(
     return FALSE;
 }
 
-/* Displays that show the same part of the desktop at a size they both list become one display with several monitors, each at a
- * refresh rate of its own, when their adapter can do that */
+/* Displays with the same part of the desktop become one with several monitors when their adapter can do that */
 static VOID
 UserCloneStoredDuplicates(
     _Inout_updates_(cStored) STORED_DISPLAY *aStored,
@@ -4019,7 +4017,6 @@ UserSourceModeToDevmode(
         pdm->dmFields |= DM_BITSPERPEL;
 }
 
-/* The refresh rate the target of a supplied path has, when the display lists it for its new size */
 static VOID
 UserTakeSuppliedRefreshRate(
     _In_ PGRAPHICS_DEVICE pGraphicsDevice,

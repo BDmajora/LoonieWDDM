@@ -53,6 +53,7 @@ static VOID Run(const char *Case, BOOL InUseAtRemoval, BOOL Primary)
     NTSTATUS Status;
 
     Updates = Detaches = Unregistered = Dereferenced = 0;
+    InitializeListHead(&gGraphicsDeviceNotifyClosed);
     InitializeListHead(&gGraphicsDeviceNotifyList);
     InitializeListHead(&gGraphicsDeviceNotifyRetired);
     gpGraphicsDeviceFirst = gpGraphicsDeviceLast = NULL;
@@ -83,8 +84,49 @@ static VOID Run(const char *Case, BOOL InUseAtRemoval, BOOL Primary)
     HOST_CHECK(Detaches == 0);
 }
 
+/* A removal query closes the device; an update that runs before the answer to the query may not open it again */
+static VOID RunQuery(const char *Case, const GUID *Answer, ULONG Expected)
+{
+    TARGET_DEVICE_REMOVAL_NOTIFICATION Notification = { 0 };
+    PGRAPHICS_DEVICE_NOTIFY Notify;
+    NTSTATUS Status;
+
+    Updates = Unregistered = Dereferenced = 0;
+    InitializeListHead(&gGraphicsDeviceNotifyList);
+    InitializeListHead(&gGraphicsDeviceNotifyRetired);
+    InitializeListHead(&gGraphicsDeviceNotifyClosed);
+    gpGraphicsDeviceFirst = gpGraphicsDeviceLast = gpPrimaryGraphicsDevice = NULL;
+    InUse = FALSE;
+    AddDevice(L"\\Device\\Video1");
+    AddDevice(L"\\Device\\Video2");
+    Notify = CONTAINING_RECORD(gGraphicsDeviceNotifyList.Flink, GRAPHICS_DEVICE_NOTIFY, ListEntry);
+
+    Notification.Event = GraphicsDeviceQueryRemove;
+    Status = EngpGraphicsDeviceNotification(&Notification, Notify);
+    HOST_CHECK_MSG(Status == STATUS_SUCCESS, "%s: the query returned 0x%x", Case, Status);
+    HOST_CHECK_MSG(Dereferenced == 1, "%s: %u files were closed", Case, Dereferenced);
+    EngpReleaseRemovedGraphicsDevices();
+    HOST_CHECK_MSG(EngpIsGraphicsDeviceRegistered(L"\\Device\\Video1"), "%s: an update opens the closed device again", Case);
+    HOST_CHECK_MSG(EngpIsGraphicsDeviceRegistered(L"\\Device\\Video2"), "%s: the other device is gone", Case);
+    HOST_CHECK_MSG(Unregistered == 0, "%s: the answer to the query will not be heard", Case);
+    if (Unregistered != 0)
+        return;
+
+    Notification.Event = *Answer;
+    Status = EngpGraphicsDeviceNotification(&Notification, Notify);
+    HOST_CHECK_MSG(Status == STATUS_SUCCESS, "%s: the answer returned 0x%x", Case, Status);
+    HOST_CHECK_MSG(!EngpIsGraphicsDeviceRegistered(L"\\Device\\Video1"), "%s: the name stays taken", Case);
+    HOST_CHECK_MSG(Updates == Expected, "%s: %u updates were queued", Case, Updates);
+    HOST_CHECK_MSG(Unregistered == 1, "%s: %u notifications were released", Case, Unregistered);
+    HOST_CHECK_MSG(Dereferenced == 1, "%s: %u files were closed", Case, Dereferenced);
+}
+
 int main(void)
 {
+    static const GUID Cancelled = { 0xcb3a4007, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+
+    RunQuery("removed", &GraphicsDeviceRemoveComplete, 0);
+    RunQuery("cancelled", &Cancelled, 1);
     Run("idle", FALSE, FALSE);
     Run("in use", TRUE, FALSE);
     Run("primary", FALSE, TRUE);

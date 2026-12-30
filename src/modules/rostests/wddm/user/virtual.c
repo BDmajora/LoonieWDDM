@@ -266,7 +266,6 @@ static NTSTATUS QueueToHardware(VIRTUAL_CLIENT *Space)
     return Status;
 }
 
-/* Runs the commands added since the last call and signals the fence after them */
 static NTSTATUS Queue(VIRTUAL_CLIENT *Space)
 {
     D3DKMT_SUBMITCOMMAND Args = {0};
@@ -413,7 +412,6 @@ static void test_fence(const GPU *Gpu)
     DestroySpace(&Space);
 }
 
-/* The contents follow the allocation when it leaves the video memory, and its addresses stay */
 static void test_eviction(const GPU *Gpu)
 {
     D3DGPU_VIRTUAL_ADDRESS Address;
@@ -701,7 +699,6 @@ static void CheckFault(const VIRTUAL_CLIENT *Space, D3DGPU_VIRTUAL_ADDRESS Addre
     ok(Status == (Space->HwQueue ? STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE : STATUS_SUCCESS), "%s: submitting nothing: %08lx\n", What, Status);
 }
 
-/* A device whose commands use an address they may not is lost, the others go on */
 static void test_page_fault(const GPU *Gpu, ACCESS_CASE Case, const char *What)
 {
     D3DDDIGPUVIRTUALADDRESS_PROTECTION_TYPE Protection = {0};
@@ -834,7 +831,6 @@ static NTSTATUS DestroyHwQueue(D3DKMT_HANDLE Queue)
     return D3DKMTDestroyHwQueue(&Args);
 }
 
-/* The Nth submission to one of the hardware queues that belong to applications */
 static const TESTGPU_TRACE_RECORD *UserSubmission(const CALLS *Calls, ULONG Nth)
 {
     ULONG Index;
@@ -905,7 +901,6 @@ static void test_old_contexts(const GPU *Gpu, D3DKMT_HANDLE Device)
     FreeCalls(&Calls);
 }
 
-/* Returns the driver's handles of the space's context and queue */
 static void test_new_queue(const GPU *Gpu, VIRTUAL_CLIENT *Space, LONG64 First, ULONG64 *Context, ULONG64 *Queue)
 {
     const TESTGPU_TRACE_RECORD *Created, *Band, *HwQueue, *Submission, *Root;

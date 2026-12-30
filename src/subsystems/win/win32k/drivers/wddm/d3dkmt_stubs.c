@@ -2653,6 +2653,24 @@ D3DKMTEscape(
 
 /* ---- VidPn source ownership ---------------------------------------------- */
 
+static NTSTATUS
+WddmBridgeCheckOwnerDesktop(
+    _In_reads_(Count) const D3DKMT_VIDPNSOURCEOWNER_TYPE *Types,
+    _In_ UINT Count)
+{
+    UINT Index;
+
+    for (Index = 0; Index < Count; ++Index)
+    {
+        if ((Types[Index] == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE || Types[Index] == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVEGDI) &&
+            WddmBridgeDesktopHidden())
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 APIENTRY
 D3DKMTSetVidPnSourceOwner(
@@ -2689,6 +2707,9 @@ D3DKMTSetVidPnSourceOwner(
             goto Cleanup;
         Captured.pType = OwnerTypes;
         Captured.pVidPnSourceId = SourceIds;
+        Status = WddmBridgeCheckOwnerDesktop(OwnerTypes, Captured.VidPnSourceCount);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
     }
     else
     {
@@ -3238,7 +3259,9 @@ APIENTRY
 D3DKMTCheckVidPnExclusiveOwnership(
     _In_ CONST D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP *pData)
 {
-    return WddmBridgeCaptureFixedIoctl(IOCTL_D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP, (PVOID)pData, sizeof(*pData), FALSE);
+    NTSTATUS Status = WddmBridgeCaptureFixedIoctl(IOCTL_D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP, (PVOID)pData, sizeof(*pData), FALSE);
+
+    return Status == STATUS_SUCCESS && WddmBridgeDesktopHidden() ? STATUS_GRAPHICS_PRESENT_OCCLUDED : Status;
 }
 
 /* ---- WDDM 1.2 additions ------------------------------------------------ */
@@ -4112,6 +4135,9 @@ D3DKMTSetVidPnSourceOwner1(
             goto Cleanup;
         Captured.Version0.pType = OwnerTypes;
         Captured.Version0.pVidPnSourceId = SourceIds;
+        Status = WddmBridgeCheckOwnerDesktop(OwnerTypes, Captured.Version0.VidPnSourceCount);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
     }
     else
     {
@@ -4169,6 +4195,9 @@ D3DKMTSetVidPnSourceOwner2(
             goto Cleanup;
         Captured.Version1.Version0.pType = OwnerTypes;
         Captured.Version1.Version0.pVidPnSourceId = SourceIds;
+        Status = WddmBridgeCheckOwnerDesktop(OwnerTypes, Captured.Version1.Version0.VidPnSourceCount);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
         if (Captured.pVidPnSourceNtHandles != NULL)
         {
             Status = WddmBridgeCaptureArray(Captured.pVidPnSourceNtHandles, Captured.Version1.Version0.VidPnSourceCount, sizeof(*NtHandles), D3DKMT_BRIDGE_MAX_ALLOCATIONS, TRUE, FALSE, (PVOID *)&NtHandles, &NtHandlesSize);

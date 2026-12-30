@@ -164,7 +164,6 @@ static LONG SupplyDuplicate(ULONG Rate)
     return UserSetSuppliedDisplayConfig(2, Paths, 4, ModeInfos, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
 }
 
-/* The faster monitor keeps its rate and is the only display; the other one shows it from a source that left the desktop */
 static VOID CheckCloned(const char *When, BOOL Cloned)
 {
     HOST_CHECK_MSG((DesktopDisplay(1) == NULL) == Cloned, "%s: the clone has a display: %u", When, DesktopDisplay(1) != NULL);

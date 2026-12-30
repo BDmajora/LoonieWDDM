@@ -17,6 +17,8 @@
 #include <libernt/dwmframe.h>
 #include "captioncache.h"
 #include "flushwait.h"
+#include <libernt/dwmdamage.h>
+#include "frameclock.h"
 #include "screencopy.h"
 #include "drivers/wddm/wddm_bridge.h"
 DBG_DEFAULT_CHANNEL(UserPainting);
@@ -82,6 +84,8 @@ typedef struct _REDIRECT_ENTRY
     RECTL        RestoreClient;
     LONG         RestoreCx;
     LONG         RestoreCy;
+    RECTL        PictureFrame;  /* parts of the picture a minimized window keeps */
+    RECTL        PictureClient;
     ULONG        AnimFlags;
     BOOL         AnimPending;
     BOOL         AnimDxValid;
@@ -115,12 +119,17 @@ typedef struct _REDIRECT_ENTRY
     ULONG        TransCurve;
     ULONG        AnimCurve;
     BOOL         OpenChecked;
+    BOOL         PreviewHidden; /* another window is previewed */
+    BOOL         Shadowless;    /* no frame shows a shadow of it now */
 } REDIRECT_ENTRY;
 
 #define COMPOSITION_ANIM_SCALE          65536
 #define COMPOSITION_ANIM_MINIMIZE_100NS (200LL * 10000LL)
 #define COMPOSITION_ANIM_RESTORE_100NS  (250LL * 10000LL)
 #define COMPOSITION_ANIM_MOVE_100NS     (175LL * 10000LL)
+#define COMPOSITION_ANIM_MAXIMIZE_100NS (250LL * 10000LL)
+/* Fitted to the motion that Windows 11 shows */
+#define COMPOSITION_ANIM_MAXIMIZE_CURVE DWM_TRANSITION_CURVE(255, 18, 0, 140)
 
 static REDIRECT_ENTRY  g_Redirects[COMPOSITION_MAX_WINDOWS];
 static ULONG           g_RedirectHighWater = 0;
@@ -131,11 +140,13 @@ static volatile LONG   g_CompositionFullDamage = FALSE;
 /* Position changes run under the exclusive USER lock, as does GETFRAME.
  * Retain the vacated and destination bounds until the compositor consumes
  * them; repainting only the new bounds leaves historical window copies. */
-static RECTL           g_CompositionPositionDamage;
-static BOOL            g_CompositionPositionDamageValid = FALSE;
+static DWM_DAMAGE_LIST g_CompositionPositionDamage;
 static DWM_WIN         g_DwmFrameWindows[DWM_MAX_WINDOWS];
+/* How each window looked before it was minimized */
+static DWM_WIN         g_DwmRestoredWindows[COMPOSITION_MAX_WINDOWS];
 static RECTL           g_DwmFrameBlurRects[DWM_MAX_BLUR_RECTS];
 static RECTL           g_DwmFrameShapeRects[DWM_MAX_SHAPE_RECTS];
+static DWM_THUMBNAIL   g_DwmFrameThumbnails[DWM_MAX_THUMBNAILS];
 /* GETFRAME hands DWM shared FRONT handles that it imports after returning to
  * user mode. Keep those surfaces alive until DWM finishes this frame and
  * asks for the next one; a resize or destroy may otherwise close a handle
@@ -268,17 +279,18 @@ IntCompositionFrameProperty(_In_ PWND Wnd, _In_ ATOM Atom)
 static ULONG
 IntCompositionDecodeColorProperty(_In_ PWND Wnd, _In_ ATOM Atom)
 {
-    ULONG_PTR Raw;
+    ULONG Raw;
 
     if (Atom == 0)
         return DWM_COLOR_DEFAULT;
-    Raw = (ULONG_PTR)UserGetProp(Wnd, Atom, FALSE);
+    /* A 32-bit program's handle values arrive sign-extended */
+    Raw = (ULONG)(ULONG_PTR)UserGetProp(Wnd, Atom, FALSE);
     if (Raw == 0)
         return DWM_COLOR_DEFAULT;
     if (Raw == DWM_COLOR_NONE)
         return DWM_COLOR_NONE;
     if (Raw & DWM_COLOR_PROP_RGB_BIT)
-        return (ULONG)(Raw & 0x00FFFFFFu);
+        return Raw & 0x00FFFFFFu;
     return DWM_COLOR_DEFAULT;
 }
 
@@ -301,7 +313,7 @@ IntCompositionTitleStamp(_In_ PWND Wnd)
     return Hash | 1u;
 }
 
-static ULONG
+ULONG
 IntCompositionEffectiveBackdropType(_In_ PWND Wnd)
 {
     ULONG PublicType = (ULONG)IntCompositionFrameProperty(Wnd, AtomDwmSystemBackdropType);
@@ -311,8 +323,6 @@ IntCompositionEffectiveBackdropType(_In_ PWND Wnd)
         return 0;
     if (PublicType >= DWM_BACKDROP_MAIN && PublicType <= DWM_BACKDROP_TABBED)
         return PublicType;
-    if (IntCompositionFrameProperty(Wnd, AtomDwmMicaEffect) != 0)
-        return DWM_BACKDROP_MAIN;
     if (gspv.bThemeActive && ThemeType >= DWM_BACKDROP_MAIN && ThemeType <= DWM_BACKDROP_TABBED)
         return ThemeType;
     return 0;
@@ -538,6 +548,8 @@ static ATOM *const g_ComposedAtoms[] =
     &AtomDwmGlassClip,
     &AtomDwmCloseTransitionProgress,
     &AtomDwmSheetOfGlass,
+    &AtomDwmForceIconic,
+    &AtomDwmHasIconicBitmap,
     &AtomDwmDarkMode,
     &AtomDwmBackdropGlass,
     &AtomDwmSystemBackdropType,
@@ -547,7 +559,7 @@ static ATOM *const g_ComposedAtoms[] =
     &AtomDwmBackdropRegion,
     &AtomDwmContentBackdrop,
     &AtomDwmUxthemeBackdropType,
-    &AtomDwmMicaEffect,
+    &AtomDwmClientAlpha,
     &AtomDwmNcRenderingPolicy,
     &AtomDwmNcRtlLayout,
     &AtomDwmBorderColor,
@@ -704,7 +716,7 @@ typedef struct _DWM_GPU_OUTPUT_SLOT
     volatile LONG Height;
     volatile LONG VidPnSourceId;
     DWM_GPU_OUTPUT_OWNER Owner;
-    HWND LentTo; /* the window whose process flips to the output itself */
+    HWND LentTo;
 } DWM_GPU_OUTPUT_SLOT;
 
 static DWM_GPU_OUTPUT_SLOT g_DwmGpuOutputs[DWM_MAX_GPU_OUTPUTS];
@@ -1079,6 +1091,18 @@ IntCompositionDwmWake(VOID)
     }
 }
 
+BOOL
+IntCompositionIsDwm(VOID)
+{
+    return g_DwmAttached && PsGetCurrentProcess() == g_DwmProcess;
+}
+
+VOID
+IntCompositionWakeDwm(VOID)
+{
+    IntCompositionDwmWake();
+}
+
 static volatile LONG g_OutputColors;
 
 VOID
@@ -1161,6 +1185,7 @@ IntCompositionFramePresented(VOID)
     ASSERT(UserIsEnteredExclusive());
     ASSERT(g_DwmFramePresented <= g_DwmFrameIssued);
     g_DwmFramePresented = g_DwmFrameIssued;
+    IntFrameClockPresented();
     IntCompositionWakeFlushWaiters();
 }
 
@@ -1308,6 +1333,26 @@ IntCompositionPrepareScreenRead(_In_opt_ HDC hDC)
     IntCompositionPrepareScreenReadUnlocked(0);
 }
 
+/* The picture of a desktop belongs to its own threads: the others fail to read the screen while it is shown */
+BOOL
+IntCompositionScreenHidden(_In_opt_ HDC hDC)
+{
+    PDC pdc;
+    BOOL Screen;
+
+    if (hDC == NULL || ExGetPreviousMode() != UserMode || UserIsEntered() || !IntIsDesktopHidden())
+        return FALSE;
+    pdc = DC_LockDc(hDC);
+    if (pdc == NULL)
+        return FALSE;
+    Screen = pdc->dctype == DCTYPE_DIRECT && pdc->ppdev != NULL &&
+             pdc->dclevel.pSurface != NULL && pdc->dclevel.pSurface == pdc->ppdev->pSurface;
+    DC_UnlockDc(pdc);
+    if (Screen)
+        EngSetLastError(ERROR_INVALID_HANDLE);
+    return Screen;
+}
+
 /* Kernel-mode PrintScreen (SnapWindow) runs under UserEnterExclusive(); flush or temporarily
  * drop the unnested USER lock so DWM can refresh its composed screen mirror before BitBlt. */
 VOID
@@ -1446,7 +1491,7 @@ IntCompositionDwmFlushWithin(_In_ ULONGLONG MaxWait)
     if (Count == 0)
     {
         BOOLEAN Pending = InterlockedCompareExchange(&g_CompositionDamaged, FALSE, FALSE) != FALSE ||
-                          g_CompositionPositionDamageValid;
+                          g_CompositionPositionDamage.Count != 0;
 
         /* An idle caller still needs refresh pacing, but must not make DWM
          * redraw an unchanged desktop. dwmapi handles this result without
@@ -1543,25 +1588,18 @@ IntCompositionDwmFlush(VOID)
     return IntCompositionDwmFlushWithin(0);
 }
 
+/* A window without a shadow in the last frame leaves none behind */
 static BOOL
-IntCompositionAccumulatePositionDamage(_In_ const RECTL *Rect)
+IntCompositionAccumulatePositionDamage(_In_opt_ const REDIRECT_ENTRY *Entry, _In_ const RECTL *Rect)
 {
-    if (Rect == NULL || Rect->left >= Rect->right || Rect->top >= Rect->bottom)
-        return FALSE;
+    return DwmDamageAdd(&g_CompositionPositionDamage, Rect->left, Rect->top, Rect->right, Rect->bottom,
+                        Entry == NULL || !Entry->Shadowless ? DWM_DAMAGE_SHADOW : 0);
+}
 
-    if (g_CompositionPositionDamageValid)
-    {
-        RECTL_bUnionRect(&g_CompositionPositionDamage,
-                         &g_CompositionPositionDamage,
-                         (PRECTL)Rect);
-    }
-    else
-    {
-        g_CompositionPositionDamage = *Rect;
-        g_CompositionPositionDamageValid = TRUE;
-    }
-
-    return TRUE;
+static VOID
+IntCompositionAddDamage(_Inout_ DWM_DAMAGE_LIST *Damage, _In_ const RECTL *Rect, _In_ BOOL Shadow)
+{
+    DwmDamageAdd(Damage, Rect->left, Rect->top, Rect->right, Rect->bottom, Shadow ? DWM_DAMAGE_SHADOW : 0);
 }
 
 static BOOL
@@ -1579,12 +1617,12 @@ IntCompositionHeldRect(_In_ const WND_REDIRECT *Redirect,
 }
 
 static BOOL
-IntCompositionDamageHeld(_In_ const WND_REDIRECT *Redirect, _In_ const RECTL *Window)
+IntCompositionDamageHeld(_In_ const REDIRECT_ENTRY *Entry, _In_ const RECTL *Window)
 {
     RECTL Held;
 
-    return IntCompositionHeldRect(Redirect, Window, &Held) &&
-           IntCompositionAccumulatePositionDamage(&Held);
+    return IntCompositionHeldRect(&Entry->Redirect, Window, &Held) &&
+           IntCompositionAccumulatePositionDamage(Entry, &Held);
 }
 
 static VOID IntCompositionCancelAnimation(_Inout_ REDIRECT_ENTRY *Entry);
@@ -1597,9 +1635,9 @@ static VOID
 IntCompositionDamageDxPublication(_Inout_ REDIRECT_ENTRY *Entry,
                                   _In_ PWND TopWnd)
 {
-    IntCompositionDamageHeld(&Entry->Redirect, (PRECTL)&TopWnd->rcWindow);
+    IntCompositionDamageHeld(Entry, (PRECTL)&TopWnd->rcWindow);
     if (!Entry->Redirect.FrontValid ||
-        !IntCompositionAccumulatePositionDamage((PRECTL)&TopWnd->rcWindow))
+        !IntCompositionAccumulatePositionDamage(Entry, (PRECTL)&TopWnd->rcWindow))
     {
         Entry->Damaged = TRUE;
     }
@@ -1720,7 +1758,7 @@ IntCompositionIsDying(_In_ PWND Wnd)
     return (Wnd->state & WNDS_DESTROYED) || (Wnd->state2 & WNDS2_INDESTROY);
 }
 
-static PWND
+PWND
 IntCompositionTopLevel(_In_ PWND Wnd)
 {
     PWND ancestor = Wnd, desktop = (Wnd != NULL) ? co_GetDesktopWindow(Wnd) : NULL;
@@ -3253,6 +3291,8 @@ IntCompositionOnWindowDestroy(_In_ PWND Wnd)
     {
         IntDCompositionOnWindowDestroy(Wnd);
         IntCompositionDropChrome(Wnd);
+        IntThumbnailOnWindowDestroy(Wnd);
+        IntIconicOnWindowDestroy(Wnd);
     }
 
     /* Drop any GL mark: the PWND may be recycled for an unrelated window. */
@@ -3265,10 +3305,10 @@ IntCompositionOnWindowDestroy(_In_ PWND Wnd)
         return;
 
     IntCompositionCancelAnimation(e);
-    if (e->WindowRectValid && IntCompositionDamageHeld(&e->Redirect, &e->WindowRect))
+    if (e->WindowRectValid && IntCompositionDamageHeld(e, &e->WindowRect))
         IntCompositionMarkDamage(FALSE);
     if (e->WindowRectValid &&
-        IntCompositionAccumulatePositionDamage(&e->WindowRect))
+        IntCompositionAccumulatePositionDamage(e, &e->WindowRect))
     {
         IntCompositionMarkDamage(FALSE);
     }
@@ -3381,7 +3421,7 @@ IntCompositionCancelAnimation(_Inout_ REDIRECT_ENTRY *Entry)
     IntCompositionEndDxAnimation(Entry);
     Entry->AnimFlags = 0;
     Entry->AnimPending = FALSE;
-    if (IntCompositionAccumulatePositionDamage(&Entry->AnimDamage))
+    if (IntCompositionAccumulatePositionDamage(Entry, &Entry->AnimDamage))
         IntCompositionMarkDamage(FALSE);
 }
 
@@ -3403,7 +3443,7 @@ IntCompositionStartAnimation(_Inout_ REDIRECT_ENTRY *Entry,
 
     if (Entry->Redirect.FrontHeld && Entry->Wnd != NULL && Flags != DWM_ANIM_MAXIMIZE)
     {
-        IntCompositionDamageHeld(&Entry->Redirect, (PRECTL)&Entry->Wnd->rcWindow);
+        IntCompositionDamageHeld(Entry, (PRECTL)&Entry->Wnd->rcWindow);
         Entry->Redirect.FrontScaled = TRUE;
         Entry->Redirect.FrontOffset.x = Entry->Redirect.FrontOffset.y = 0;
     }
@@ -3964,7 +4004,7 @@ IntCompositionOnWindowResize(_In_ PWND Wnd)
     OldWindowRectValid = e->WindowRectValid;
     WasMinimized = e->Minimized;
     if (OldWindowRectValid)
-        PositionDamaged |= IntCompositionDamageHeld(&e->Redirect, &OldWindowRect);
+        PositionDamaged |= IntCompositionDamageHeld(e, &OldWindowRect);
     Minimized = (Wnd->style & WS_MINIMIZE) != 0;
     Maximized = (Wnd->style & WS_MAXIMIZE) != 0;
 
@@ -3990,6 +4030,11 @@ IntCompositionOnWindowResize(_In_ PWND Wnd)
     {
         IntCompositionStartAnimation(e, &OldWindowRect, (PRECTL)&Wnd->rcWindow,
                                      Maximized ? DWM_ANIM_MAXIMIZE : DWM_ANIM_MOVE);
+        if (e->AnimFlags != 0)
+        {
+            e->AnimDuration = DwmScaleAnimation(COMPOSITION_ANIM_MAXIMIZE_100NS, IntCompositionAnimationScale());
+            e->AnimCurve = COMPOSITION_ANIM_MAXIMIZE_CURVE;
+        }
         MaximizeStarted = e->AnimFlags == DWM_ANIM_MAXIMIZE;
     }
     else if (e->AnimFlags != 0 && OldWindowRectValid &&
@@ -4007,10 +4052,10 @@ IntCompositionOnWindowResize(_In_ PWND Wnd)
      * bounds. This preserves strict Z order without turning a small move into
      * a full-screen clear, blend and scan-out. */
     if (e->WindowRectValid)
-        PositionDamaged |= IntCompositionAccumulatePositionDamage(&e->WindowRect);
+        PositionDamaged |= IntCompositionAccumulatePositionDamage(e, &e->WindowRect);
     if (IntCompositionIsCompositable(Wnd))
     {
-        PositionDamaged |= IntCompositionAccumulatePositionDamage((PRECTL)&Wnd->rcWindow);
+        PositionDamaged |= IntCompositionAccumulatePositionDamage(e, (PRECTL)&Wnd->rcWindow);
         e->WindowRect = Wnd->rcWindow;
         e->WindowRectValid = TRUE;
     }
@@ -4056,7 +4101,7 @@ IntCompositionOnWindowResize(_In_ PWND Wnd)
         }
         if (MaximizeStarted && e->Redirect.FrontHeld && !e->Redirect.FrontScaled)
             e->AnimPending = TRUE;
-        if (IntCompositionDamageHeld(&e->Redirect, (PRECTL)&Wnd->rcWindow))
+        if (IntCompositionDamageHeld(e, (PRECTL)&Wnd->rcWindow))
             IntCompositionMarkDamage(FALSE);
     }
 }
@@ -4095,8 +4140,8 @@ IntCompositionDamageWindow(_In_opt_ PWND Wnd)
         e->Damaged = TRUE;
         /* Explicit window damage must survive a simultaneous partial backing
          * publication, whose pixel bounds alone do not cover metadata changes. */
-        IntCompositionAccumulatePositionDamage((PRECTL)&e->Wnd->rcWindow);
-        IntCompositionDamageHeld(&e->Redirect, (PRECTL)&e->Wnd->rcWindow);
+        IntCompositionAccumulatePositionDamage(e, (PRECTL)&e->Wnd->rcWindow);
+        IntCompositionDamageHeld(e, (PRECTL)&e->Wnd->rcWindow);
         IntCompositionMarkDamage(FALSE);
     }
     else
@@ -4124,6 +4169,12 @@ VOID
 IntCompositionFramePropChanged(_In_ PWND Wnd, _In_ ATOM Atom)
 {
     ASSERT(UserIsEnteredExclusive());
+    if (Atom == AtomDwmForceIconic || Atom == AtomDwmHasIconicBitmap)
+    {
+        if (gbCompositionEnabled && IntCompositionShowsOnDesktop(Wnd))
+            IntIconicPropChanged(Wnd, Atom);
+        return;
+    }
     if ((Atom == AtomDwmCompositionHold || Atom == AtomDwmShellHold) && Wnd == UserGetDesktopWindow())
     {
         if (gbCompositionEnabled)
@@ -4144,9 +4195,9 @@ IntCompositionDamageWindowMetadata(_In_opt_ PWND Wnd)
     if (Wnd != NULL &&
         (e = IntCompositionFind(IntCompositionTopLevel(Wnd))) != NULL &&
         e->WindowRectValid &&
-        IntCompositionAccumulatePositionDamage(&e->WindowRect))
+        IntCompositionAccumulatePositionDamage(e, &e->WindowRect))
     {
-        IntCompositionDamageHeld(&e->Redirect, &e->WindowRect);
+        IntCompositionDamageHeld(e, &e->WindowRect);
         IntCompositionMarkDamage(FALSE);
     }
     else
@@ -4558,7 +4609,7 @@ IntCompositionTakeDesktopErase(_In_ HDC hDC)
         IntCompositionMarkDamage(TRUE);
         return TRUE;
     }
-    IntCompositionAccumulatePositionDamage(&Exposed);
+    IntCompositionAccumulatePositionDamage(NULL, &Exposed);
     IntCompositionMarkDamage(FALSE);
     return TRUE;
 }
@@ -4730,8 +4781,8 @@ IntCompositionPublishHeld(_Inout_ REDIRECT_ENTRY *Entry, _In_ LONGLONG Now,
         return FALSE;
     }
 
-    IntCompositionDamageHeld(Redirect, (PRECTL)&Entry->Wnd->rcWindow);
-    IntCompositionAccumulatePositionDamage((PRECTL)&Entry->Wnd->rcWindow);
+    IntCompositionDamageHeld(Entry, (PRECTL)&Entry->Wnd->rcWindow);
+    IntCompositionAccumulatePositionDamage(Entry, (PRECTL)&Entry->Wnd->rcWindow);
 
     RtlZeroMemory(&Old, sizeof(Old));
     Old.psurfFront = Redirect->psurfFront;
@@ -5079,7 +5130,7 @@ IntCompositionFillsOutput(_In_ PWND Wnd, _In_ const DWM_GPU_OUTPUT_SLOT *Slot)
     if (Desktop == NULL || Wnd->spwndParent != Desktop || !IntCompositionIsCompositable(Wnd) ||
         (Wnd->style & WS_MINIMIZE) || (Wnd->ExStyle & WS_EX_LAYERED) || Wnd->hrgnClip != NULL ||
         IntIsWindowCloaked(Wnd) || IntCompositionHasVisibleChild(Wnd) || IntCompositionCornerRadius(Wnd) != 0 ||
-        IntDCompositionQueryWindowTargets(Wnd) != 0 ||
+        IntDCompositionQueryWindowTargets(Wnd) != 0 || IntThumbnailShownIn(Wnd) || IntPreviewIsActive() || IntMagnifyIsActive() ||
         !RtlEqualMemory(&Wnd->rcWindow, &Output, sizeof(Output)) ||
         !RtlEqualMemory(&Wnd->rcClient, &Output, sizeof(Output)))
     {
@@ -5092,7 +5143,8 @@ IntCompositionFillsOutput(_In_ PWND Wnd, _In_ const DWM_GPU_OUTPUT_SLOT *Slot)
         Entry->Redirect.DxPublishedUpdateId == 0 || !(Entry->Redirect.DxFlags & DWM_DX_PUBLISH_FLIP) ||
         (Entry->Redirect.DxFlags & (DWM_DX_PUBLISH_PREMULTIPLIED | DWM_DX_PUBLISH_LAYER |
                                     DWM_DX_PUBLISH_SOURCE_REGION | DWM_DX_PUBLISH_UNSCALED)) ||
-        Entry->Redirect.DxRotation > DWM_DX_ROTATION_IDENTITY || Entry->Redirect.DxColorSpace != 0 ||
+        Entry->Redirect.DxRotation > DWM_DX_ROTATION_IDENTITY ||
+        (Entry->Redirect.DxColorSpace != 0 && Entry->Redirect.DxInfo.Format != DWM_DX_FORMAT_R16G16B16A16_FLOAT) ||
         Entry->Redirect.DxInfo.Width != (ULONG)Slot->Width || Entry->Redirect.DxInfo.Height != (ULONG)Slot->Height ||
         !RtlEqualLuid(&Entry->Redirect.DxAdapterLuid, &Slot->Owner.AdapterLuid))
     {
@@ -5120,6 +5172,8 @@ IntCompositionFillsOutput(_In_ PWND Wnd, _In_ const DWM_GPU_OUTPUT_SLOT *Slot)
 static VOID
 IntCompositionEndLoan(_Inout_ DWM_GPU_OUTPUT_SLOT *Slot)
 {
+    RECTL Output;
+
     ASSERT(UserIsEnteredExclusive());
     ASSERT(Slot->LentTo != NULL);
     ASSERT(Slot->Owner.Generation != 0);
@@ -5127,7 +5181,13 @@ IntCompositionEndLoan(_Inout_ DWM_GPU_OUTPUT_SLOT *Slot)
     (VOID)WddmBridgeLendSource(&Slot->Owner.AdapterLuid, Slot->Owner.VidPnSourceId, Slot->Owner.Generation, 0);
     Slot->LentTo = NULL;
     g_DwmOutputReturned = TRUE;
-    IntCompositionMarkDamage(TRUE);
+    Output.left = Slot->X;
+    Output.top = Slot->Y;
+    Output.right = Output.left + Slot->Width;
+    Output.bottom = Output.top + Slot->Height;
+    ASSERT(!RECTL_bIsEmptyRect(&Output));
+    IntCompositionAddDamage(&g_CompositionPositionDamage, &Output, FALSE);
+    IntCompositionMarkDamage(FALSE);
 }
 
 static VOID
@@ -5146,6 +5206,85 @@ IntCompositionReviewLoans(VOID)
         if (Wnd == NULL || !IntCompositionFillsOutput(Wnd, Slot))
             IntCompositionEndLoan(Slot);
     }
+}
+
+/* No window of the desktop that was shown before keeps an output, not even one that has stopped responding */
+VOID
+IntCompositionDesktopSwitched(_Out_ PDWM_TAKEN_OUTPUTS Outputs)
+{
+    ULONG Index;
+
+    ASSERT(UserIsEnteredExclusive());
+    Outputs->Count = 0;
+    if (!g_DwmAttached)
+        return;
+    IntCompositionReviewLoans();
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        const DWM_GPU_OUTPUT_SLOT *Slot = &g_DwmGpuOutputs[Index];
+
+        ASSERT(Slot->LentTo == NULL || Slot->Owner.Generation != 0);
+        if (Slot->Window == NULL || Slot->Owner.Generation == 0)
+            continue;
+        Outputs->Output[Outputs->Count].AdapterLuid = Slot->Owner.AdapterLuid;
+        Outputs->Output[Outputs->Count].VidPnSourceId = Slot->Owner.VidPnSourceId;
+        Outputs->Output[Outputs->Count].Generation = Slot->Owner.Generation;
+        ++Outputs->Count;
+    }
+    IntCompositionMarkDamage(TRUE);
+}
+
+/* The display driver waits for frames of the previous owner here, so no USER lock may be held */
+VOID
+IntCompositionTakeOutputs(_In_ const DWM_TAKEN_OUTPUTS *Outputs)
+{
+    BOOL Taken = FALSE;
+    ULONG Index;
+
+    ASSERT(!UserIsEntered());
+    ASSERT(Outputs->Count <= DWM_MAX_GPU_OUTPUTS);
+    for (Index = 0; Index < Outputs->Count; ++Index)
+    {
+        if (NT_SUCCESS(WddmBridgeTakeSource(&Outputs->Output[Index].AdapterLuid, Outputs->Output[Index].VidPnSourceId,
+                                            Outputs->Output[Index].Generation)))
+        {
+            Taken = TRUE;
+        }
+    }
+    if (!Taken)
+        return;
+    UserEnterExclusive();
+    g_DwmOutputReturned = TRUE;
+    IntCompositionMarkDamage(TRUE);
+    UserLeave();
+}
+
+static NTSTATUS
+IntCompositionShowGamma(_In_ PWND Wnd, _In_ const DWM_DIRECT_OUTPUT *Request)
+{
+    ULONG Index;
+
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(Request->Device != 0);
+    if (!gbCompositionEnabled || !IntCompositionIsCompositable(Wnd) || (Wnd->style & WS_MINIMIZE))
+        return STATUS_NOT_SUPPORTED;
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        const DWM_GPU_OUTPUT_SLOT *Slot = &g_DwmGpuOutputs[Index];
+
+        if (Slot->Window == NULL || Slot->Owner.Generation == 0 || Slot->Owner.VidPnSourceId != Request->VidPnSourceId ||
+            !RtlEqualLuid(&Slot->Owner.AdapterLuid, &Request->AdapterLuid))
+        {
+            continue;
+        }
+        if (Wnd->rcWindow.left > Slot->X || Wnd->rcWindow.top > Slot->Y || Wnd->rcWindow.right < Slot->X + Slot->Width ||
+            Wnd->rcWindow.bottom < Slot->Y + Slot->Height)
+        {
+            return STATUS_NOT_SUPPORTED;
+        }
+        return WddmBridgeShowSourceGamma(&Slot->Owner.AdapterLuid, Slot->Owner.VidPnSourceId, Slot->Owner.Generation, Request->Device);
+    }
+    return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS
@@ -5171,8 +5310,8 @@ IntCompositionDwmDirectOutput(_In_ PVOID pUser)
     _SEH2_END;
 
     if (Request.StructSize != sizeof(Request) || Request.Window == 0 || Request.Window > MAXULONG_PTR ||
-        Request.Action < DWM_DIRECT_OUTPUT_QUERY || Request.Action > DWM_DIRECT_OUTPUT_RETURN ||
-        (Request.Device != 0) != (Request.Action == DWM_DIRECT_OUTPUT_BORROW))
+        Request.Action < DWM_DIRECT_OUTPUT_QUERY || Request.Action > DWM_DIRECT_OUTPUT_SHOW_GAMMA ||
+        (Request.Device != 0) != (Request.Action == DWM_DIRECT_OUTPUT_BORROW || Request.Action == DWM_DIRECT_OUTPUT_SHOW_GAMMA))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -5186,6 +5325,8 @@ IntCompositionDwmDirectOutput(_In_ PVOID pUser)
         IntCompositionEndLoan(Slot);
         return STATUS_SUCCESS;
     }
+    if (Request.Action == DWM_DIRECT_OUTPUT_SHOW_GAMMA)
+        return IntCompositionShowGamma(TopWnd, &Request);
     if (SourceWnd != TopWnd || !gbCompositionEnabled || !g_DwmAttached || IntCompositionHeld())
         return STATUS_NOT_SUPPORTED;
     for (Index = 0; Slot == NULL && Index < DWM_MAX_GPU_OUTPUTS; ++Index)
@@ -5234,6 +5375,213 @@ IntCompositionDwmDirectOutput(_In_ PVOID pUser)
  * mid-paint). dwm blends + presents; the kernel compose pass stays yielded.
  * Runs under the USER lock (NtUserCallOneParam is exclusive).
  */
+/* The parts of a resizable frame that DWM leaves out, inside the window. TRUE if it shows them all the same. */
+static BOOL
+IntCompositionResizeBorders(_In_ PWND Wnd, _In_ const RECTL *Shown, _In_ const RECTL *Client, _In_ BOOL ResizeOnly,
+                            _Out_ PRECTL Border)
+{
+    LONG EdgeX = ResizeOnly ? 0 : UserGetSystemMetrics(SM_CXBORDER);
+    LONG EdgeY = ResizeOnly ? 0 : UserGetSystemMetrics(SM_CYBORDER);
+    BOOL HasCaption = (Wnd->style & WS_CAPTION) == WS_CAPTION;
+    PMONITOR Monitor;
+    SIZE Size;
+
+    ASSERT(!(Wnd->style & (WS_CHILD | WS_MINIMIZE)));
+    ASSERT((Wnd->style & WS_THICKFRAME) || HasCaption);
+    RECTL_vSetEmptyRect(Border);
+    if (Wnd->style & WS_MAXIMIZE)
+    {
+        Monitor = UserMonitorFromRect((PRECTL)Shown, MONITOR_DEFAULTTONEAREST);
+        if (Monitor != NULL)
+        {
+            Border->left = max(0, Monitor->rcWork.left - Shown->left);
+            Border->top = max(0, Monitor->rcWork.top - Shown->top);
+            Border->right = max(0, Shown->right - Monitor->rcWork.right);
+            Border->bottom = max(0, Shown->bottom - Monitor->rcWork.bottom);
+        }
+        return FALSE;
+    }
+    UserGetWindowBorders(Wnd, Wnd->style, Wnd->ExStyle, &Size, FALSE);
+    Border->left = max(0, min(Size.cx, Client->left) - EdgeX);
+    Border->right = max(0, min(Size.cx, Shown->right - Shown->left - Client->right) - EdgeX);
+    Border->bottom = max(0, min(Size.cy, Shown->bottom - Shown->top - Client->bottom) - EdgeY);
+    if (ResizeOnly)
+        Border->top = max(0, min(Size.cy, Client->top));
+    return !ResizeOnly && (Client->top > (HasCaption ? Size.cy : 0) ||
+                           (IntCompositionFrameProperty(Wnd, AtomDwmCaptionState) & DWM_CAPTION_STATE_VALID));
+}
+
+BOOL
+IntCompositionShowsOnDesktop(_In_ PWND Wnd)
+{
+    return IntCompositionIsTopLevel(Wnd);
+}
+
+/* A window whose hiding is animated leaves its last picture to its thumbnails */
+static BOOL
+IntCompositionKeepsHiddenPicture(_In_ PWND Wnd)
+{
+    const REDIRECT_ENTRY *Entry = IntCompositionFind(Wnd);
+
+    ASSERT(!(Wnd->style & WS_VISIBLE));
+    return Entry != NULL && Entry->Redirect.FrontValid && Entry->Redirect.psurfFront != NULL &&
+           !RECTL_bIsEmptyRect(&Entry->PictureFrame) && !IntCompositionHasNoRedirectionBitmap(Wnd) &&
+           (Wnd->style & WS_CAPTION) == WS_CAPTION && !(Wnd->ExStyle & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) &&
+           UserGetProp(Wnd, AtomDwmTransitionsDisabled, FALSE) == NULL;
+}
+
+/* Hides all windows that show now, except the target with the windows it owns and those that opted out */
+VOID
+IntCompositionPreview(_In_ BOOL Active, _In_opt_ PWND Target)
+{
+    PWND Desktop = UserGetInputDesktopWindow(), Wnd, Owner;
+    PDESKTOPINFO Info = Desktop != NULL && Desktop->head.rpdesk != NULL ? Desktop->head.rpdesk->pDeskInfo : NULL;
+    REDIRECT_ENTRY *Entry;
+
+    ASSERT(UserIsEnteredExclusive());
+    for (Wnd = Desktop != NULL ? Desktop->spwndChild : NULL; Wnd != NULL; Wnd = Wnd->spwndNext)
+    {
+        Entry = IntCompositionFind(Wnd);
+        if (Entry == NULL)
+            continue;
+        for (Owner = Wnd; Target != NULL && Owner != NULL && Owner != Target; Owner = Owner->spwndOwner);
+        Entry->PreviewHidden = Active && (Target == NULL || Owner == NULL) && (Info == NULL || (Wnd != Info->spwndShell && Wnd != Info->spwndBkGnd)) &&
+                               UserGetProp(Wnd, AtomDwmExcludedFromPeek, FALSE) == NULL;
+    }
+    IntCompositionDamageWindow(NULL);
+}
+
+/* Gives a minimized window the frame it had before */
+static VOID
+IntCompositionRestoreLook(_Inout_ PDWM_WIN Window, _In_ const DWM_WIN *Restored)
+{
+    const ULONG Kept = DWM_WINDOW_FRAME_ALPHA | DWM_WINDOW_PREMULTIPLIED_ALPHA | DWM_WINDOW_CLIENT_ALPHA |
+                       DWM_WINDOW_DARK | DWM_WINDOW_NC_SHADOW;
+
+    ASSERT(Window->WindowHandle == Restored->WindowHandle);
+    Window->BackdropType = Restored->BackdropType;
+    Window->BackdropOpacity = Restored->BackdropOpacity;
+    Window->BackdropColor = Restored->BackdropColor;
+    Window->BackdropColorization = Restored->BackdropColorization;
+    Window->BackdropRegion = Restored->BackdropRegion;
+    Window->BackdropGlass = Restored->BackdropGlass;
+    Window->ContentBackdrop = Restored->ContentBackdrop;
+    Window->BackdropNcExtend = Restored->BackdropNcExtend;
+    Window->BackdropNcExtendLeft = Restored->BackdropNcExtendLeft;
+    Window->BackdropNcExtendRight = Restored->BackdropNcExtendRight;
+    Window->BackdropNcExtendBottom = Restored->BackdropNcExtendBottom;
+    Window->ClientX = Restored->ClientX;
+    Window->ClientY = Restored->ClientY;
+    Window->ClientWidth = Restored->ClientWidth;
+    Window->ClientHeight = Restored->ClientHeight;
+    Window->BaseClientWidth = Restored->BaseClientWidth;
+    Window->BaseClientHeight = Restored->BaseClientHeight;
+    Window->CornerRadius = Restored->CornerRadius;
+    RtlCopyMemory(Window->CaptionButtons, Restored->CaptionButtons, sizeof(Window->CaptionButtons));
+    Window->CaptionState = Restored->CaptionState;
+    Window->ResizeBorderLeft = Restored->ResizeBorderLeft;
+    Window->ResizeBorderRight = Restored->ResizeBorderRight;
+    Window->ResizeBorderBottom = Restored->ResizeBorderBottom;
+    Window->ResizeBorderTop = Restored->ResizeBorderTop;
+    Window->SourceX = Restored->SourceX;
+    Window->SourceY = Restored->SourceY;
+    Window->ChromeFlags = Restored->ChromeFlags;
+    Window->CaptionColor = Restored->CaptionColor;
+    Window->BorderColor = Restored->BorderColor;
+    Window->TextColor = Restored->TextColor;
+    Window->TitleStamp = Restored->TitleStamp;
+    Window->IconHandle = Restored->IconHandle;
+    Window->CaptionHeight = Restored->CaptionHeight;
+    Window->FrameBorderX = Restored->FrameBorderX;
+    Window->FrameBorderY = Restored->FrameBorderY;
+    Window->LayerFlags = (Window->LayerFlags & ~Kept) | (Restored->LayerFlags & Kept);
+}
+
+static BOOL
+IntCompositionHasLastPicture(_In_ PWND Wnd)
+{
+    const REDIRECT_ENTRY *Entry = IntCompositionFind(Wnd);
+
+    return Entry != NULL && Entry->Redirect.FrontValid && Entry->Redirect.psurfFront != NULL &&
+           !RECTL_bIsEmptyRect(&Entry->PictureClient);
+}
+
+/* The client area of the window or of its child Source in the picture that dwm has of the window */
+BOOL
+IntCompositionContentBounds(_In_ PWND Top, _In_ PWND Source, _Out_ PRECTL Bounds)
+{
+    ASSERT(UserIsEntered());
+    ASSERT(IntCompositionTopLevel(Source) == Top);
+    RECTL_vSetEmptyRect(Bounds);
+    if (!(Top->style & WS_VISIBLE) || (Top->style & WS_MINIMIZE))
+    {
+        if (Top != Source || !IntCompositionHasLastPicture(Top))
+            return FALSE;
+        *Bounds = IntCompositionFind(Top)->PictureClient;
+        return TRUE;
+    }
+    if (Top != Source && !IntIsWindowVisible(Source))
+        return FALSE;
+    *Bounds = Source->rcClient;
+    RECTL_vOffsetRect(Bounds, -Top->rcWindow.left, -Top->rcWindow.top);
+    return TRUE;
+}
+
+BOOL
+IntCompositionPictureBounds(_In_ PWND Wnd, _In_ BOOL ClientOnly, _Out_ PRECTL Bounds)
+{
+    REDIRECT_ENTRY *Entry = IntCompositionFind(Wnd);
+    RECTL Client, Border;
+
+    ASSERT(UserIsEntered());
+    ASSERT(IntCompositionIsTopLevel(Wnd));
+    if (!(Wnd->style & WS_VISIBLE))
+    {
+        if (!IntCompositionKeepsHiddenPicture(Wnd))
+        {
+            RECTL_vSetEmptyRect(Bounds);
+            return FALSE;
+        }
+        RECTL_vSetRect(Bounds, 0, 0, Entry->Redirect.cx, Entry->Redirect.cy);
+        if (ClientOnly)
+            *Bounds = Entry->PictureClient;
+        return TRUE;
+    }
+    if ((Wnd->style & WS_MINIMIZE) && (Entry == NULL || RECTL_bIsEmptyRect(&Entry->PictureFrame)))
+    {
+        RECTL_vSetEmptyRect(Bounds);
+        return FALSE;
+    }
+    if (Wnd->style & WS_MINIMIZE)
+    {
+        *Bounds = ClientOnly ? Entry->PictureClient : Entry->PictureFrame;
+        return TRUE;
+    }
+    Client = *(PRECTL)&Wnd->rcClient;
+    RECTL_vOffsetRect(&Client, -Wnd->rcWindow.left, -Wnd->rcWindow.top);
+    if (ClientOnly)
+    {
+        *Bounds = Client;
+        return TRUE;
+    }
+    RECTL_vSetRect(Bounds, 0, 0, Wnd->rcWindow.right - Wnd->rcWindow.left, Wnd->rcWindow.bottom - Wnd->rcWindow.top);
+    if (!(Wnd->style & WS_MINIMIZE) && ((Wnd->style & WS_THICKFRAME) || (Wnd->style & WS_CAPTION) == WS_CAPTION))
+    {
+        if (IntCompositionResizeBorders(Wnd, (PRECTL)&Wnd->rcWindow, &Client,
+                                        !(Wnd->style & WS_MAXIMIZE) &&
+                                            IntCompositionFrameProperty(Wnd, AtomDwmResizeOnlyFrame) != 0,
+                                        &Border))
+        {
+            return TRUE;
+        }
+        Bounds->left += Border.left;
+        Bounds->top += Border.top;
+        Bounds->right -= Border.right;
+        Bounds->bottom -= Border.bottom;
+    }
+    return TRUE;
+}
+
 NTSTATUS
 IntCompositionDwmGetFrame(_In_ PVOID pUser)
 {
@@ -5252,9 +5600,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
     BOOL AnimRunning = FALSE;
     BOOL ResizeOnly;
     BOOL PositionDamageValid;
-    RECTL PositionDamage;
-    RECTL rcDmg = {0, 0, 0, 0};
-    RECTL rcContent = {0, 0, 0, 0};
+    DWM_DAMAGE_LIST Damage;
     NTSTATUS Status = STATUS_SUCCESS;
 
     if (PsGetCurrentProcess() != g_DwmProcess)
@@ -5288,6 +5634,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         Frame.WinArrayBase = DWM_WINARRAY_BASE;
         Frame.BlurRectArrayBase = DWM_BLURRECTARRAY_BASE;
         Frame.ShapeRectArrayBase = DWM_SHAPERECTARRAY_BASE;
+        Frame.ThumbnailArrayBase = DWM_THUMBNAILARRAY_BASE;
         Frame.Held = 1;
         if (g_ScreenReadRequest != g_ScreenReadServed)
             Frame.ScreenReadRequest = (ULONG)g_ScreenReadRequest;
@@ -5334,7 +5681,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
 
     RtlZeroMemory(&Frame, sizeof(Frame));
     Frame.Magic = DWM_FRAME_MAGIC;
-    IntCompositionUpdateCursorSuppression(Input.PointerComposed != 0);
+    IntCompositionUpdateCursorSuppression(Input.PointerComposed != 0 || IntMagnifyIsActive());
     g_DwmScreenMirror = Input.ScreenMirror != 0;
     if (Input.ScreenReadServed != 0)
     {
@@ -5385,8 +5732,13 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
          pwndChild != NULL && n < DWM_MAX_WINDOWS;
          pwndChild = pwndChild->spwndNext)
     {
-        if (IntCompositionIsCompositable(pwndChild))
+        if (IntCompositionIsCompositable(pwndChild) ||
+            (!(pwndChild->style & WS_VISIBLE) &&
+             ((IntThumbnailIsSource(pwndChild) && IntCompositionKeepsHiddenPicture(pwndChild)) ||
+              (IntThumbnailIsContent(pwndChild) && IntCompositionHasLastPicture(pwndChild)))))
+        {
             s_stack[n++] = pwndChild;
+        }
     }
 
     /* A D3D present may have written a CDD redirection bitmap through the
@@ -5420,12 +5772,9 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
      * after unlock and therefore cannot be lost by this frame. */
     dirty = InterlockedExchange(&g_CompositionDamaged, FALSE);
     fullDamage = InterlockedExchange(&g_CompositionFullDamage, FALSE);
-    PositionDamageValid = g_CompositionPositionDamageValid;
-    PositionDamage = g_CompositionPositionDamage;
-    g_CompositionPositionDamageValid = FALSE;
-
-    if (PositionDamageValid)
-        rcDmg = PositionDamage;
+    Damage = g_CompositionPositionDamage;
+    PositionDamageValid = Damage.Count != 0;
+    g_CompositionPositionDamage.Count = 0;
 
     for (i = 0; i < n && count < DWM_MAX_WINDOWS; i++)
     {
@@ -5634,7 +5983,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         Shown = *(PRECTL)&w->rcWindow;
         IntCompositionHeldRect(&e->Redirect, (PRECTL)&w->rcWindow, &Shown);
         /* DWM still takes the frames of a cloaked window, but shows it nowhere */
-        if (IntIsWindowCloaked(w))
+        if (IntIsWindowCloaked(w) || e->PreviewHidden || !(w->style & WS_VISIBLE))
             RECTL_vOffsetRect(&Shown, COMPOSITION_CLOAKED_OFFSET, COMPOSITION_CLOAKED_OFFSET);
         g_DwmFrameWindows[count].x = Shown.left;
         g_DwmFrameWindows[count].y = Shown.top;
@@ -5804,6 +6153,8 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         g_DwmFrameWindows[count].BorderColor = IntCompositionDecodeColorProperty(w, AtomDwmBorderColor);
         g_DwmFrameWindows[count].TextColor = IntCompositionDecodeColorProperty(w, AtomDwmTextColor);
         g_DwmFrameWindows[count].TitleStamp = 0;
+        g_DwmFrameWindows[count].ThumbnailStamp = 0;
+        g_DwmFrameWindows[count].PreviewStamp = 0;
         g_DwmFrameWindows[count].IconHandle = 0;
         {
             BOOLEAN NcDisabled = IntCompositionWindowNcDisabled(w);
@@ -5901,38 +6252,29 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
             ((w->style & WS_THICKFRAME) || (w->style & WS_CAPTION) == WS_CAPTION))
         {
             PDWM_WIN Frame = &g_DwmFrameWindows[count];
-            LONG EdgeX = ResizeOnly ? 0 : UserGetSystemMetrics(SM_CXBORDER);
-            LONG EdgeY = ResizeOnly ? 0 : UserGetSystemMetrics(SM_CYBORDER);
-            SIZE Border;
+            RECTL FrameRect = {Frame->x, Frame->y, Frame->x + Frame->cx, Frame->y + Frame->cy};
+            RECTL Client = {Frame->ClientX, Frame->ClientY, Frame->ClientX + Frame->ClientWidth,
+                            Frame->ClientY + Frame->ClientHeight};
+            RECTL Border;
 
-            if (w->style & WS_MAXIMIZE)
-            {
-                RECTL Shown = { Frame->x, Frame->y, Frame->x + Frame->cx, Frame->y + Frame->cy };
-                PMONITOR Monitor = UserMonitorFromRect(&Shown, MONITOR_DEFAULTTONEAREST);
+            if (IntCompositionResizeBorders(w, &FrameRect, &Client, ResizeOnly, &Border))
+                Frame->ChromeFlags |= DWM_CHROME_KEEP_RESIZE_BORDERS;
+            Frame->ResizeBorderLeft = Border.left;
+            Frame->ResizeBorderTop = Border.top;
+            Frame->ResizeBorderRight = Border.right;
+            Frame->ResizeBorderBottom = Border.bottom;
+        }
+        if (!(w->style & WS_MINIMIZE))
+        {
+            const DWM_WIN *Frame = &g_DwmFrameWindows[count];
 
-                if (Monitor != NULL)
-                {
-                    Frame->ResizeBorderLeft = max(0, Monitor->rcWork.left - Shown.left);
-                    Frame->ResizeBorderTop = max(0, Monitor->rcWork.top - Shown.top);
-                    Frame->ResizeBorderRight = max(0, Shown.right - Monitor->rcWork.right);
-                    Frame->ResizeBorderBottom = max(0, Shown.bottom - Monitor->rcWork.bottom);
-                }
-            }
+            if (Frame->ChromeFlags & DWM_CHROME_KEEP_RESIZE_BORDERS)
+                RECTL_vSetRect(&e->PictureFrame, 0, 0, Frame->cx, Frame->cy);
             else
-            {
-                UserGetWindowBorders(w, w->style, w->ExStyle, &Border, FALSE);
-                if (!ResizeOnly && (Frame->ClientY > ((w->style & WS_CAPTION) == WS_CAPTION ? Border.cy : 0) ||
-                                    (IntCompositionFrameProperty(w, AtomDwmCaptionState) & DWM_CAPTION_STATE_VALID)))
-                {
-                    Frame->ChromeFlags |= DWM_CHROME_KEEP_RESIZE_BORDERS;
-                }
-
-                Frame->ResizeBorderLeft = max(0, min(Border.cx, Frame->ClientX) - EdgeX);
-                Frame->ResizeBorderRight = max(0, min(Border.cx, Frame->cx - Frame->ClientX - Frame->ClientWidth) - EdgeX);
-                Frame->ResizeBorderBottom = max(0, min(Border.cy, Frame->cy - Frame->ClientY - Frame->ClientHeight) - EdgeY);
-                if (ResizeOnly)
-                    Frame->ResizeBorderTop = max(0, min(Border.cy, Frame->ClientY));
-            }
+                RECTL_vSetRect(&e->PictureFrame, Frame->ResizeBorderLeft, Frame->ResizeBorderTop,
+                           Frame->cx - Frame->ResizeBorderRight, Frame->cy - Frame->ResizeBorderBottom);
+            RECTL_vSetRect(&e->PictureClient, Frame->ClientX, Frame->ClientY,
+                           Frame->ClientX + Frame->ClientWidth, Frame->ClientY + Frame->ClientHeight);
         }
         if (AtomDwmTransition != 0)
         {
@@ -5973,7 +6315,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
                 g_DwmFrameWindows[count].AnimCx = rcAnim.right - rcAnim.left;
                 g_DwmFrameWindows[count].AnimCy = rcAnim.bottom - rcAnim.top;
             }
-            RECTL_bUnionRect(&rcDmg, &rcDmg, &rcAnimDamage);
+            IntCompositionAddDamage(&Damage, &rcAnimDamage, TRUE);
         }
         if (g_DwmFrameWindows[count].AnimFlags == 0 && Held && e->Redirect.FrontScaled)
         {
@@ -6011,6 +6353,8 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
             {
                 lf |= DWM_WINDOW_PREMULTIPLIED_ALPHA;
             }
+            if (IntCompositionFrameProperty(w, AtomDwmClientAlpha) != 0)
+                lf |= DWM_WINDOW_CLIENT_ALPHA;
             if ((!(w->style & (WS_MINIMIZE | WS_MAXIMIZE)) ||
                  ((w->style & WS_MAXIMIZE) &&
                   (g_DwmFrameWindows[count].AnimFlags == DWM_ANIM_MOVE ||
@@ -6040,16 +6384,20 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
                 lf |= DWM_WINDOW_DX_SCANOUT;
             if (e->Redirect.DxFlags & DWM_DX_PUBLISH_UNSCALED)
                 lf |= DWM_WINDOW_DX_UNSCALED;
+            if (IntGetWindowDisplayAffinity(w) != WDA_NONE)
+                lf |= DWM_WINDOW_PROTECTED;
             g_DwmFrameWindows[count].LayerFlags = lf;
         }
         {
             ULONG TransAlpha;
+            RECTL TransDamage = {0, 0, 0, 0};
 
             if (e->TransActive)
                 AnimRunning = TRUE;
             TransAlpha = IntCompositionEvaluateTransition(e, w, now,
                                                           &g_DwmFrameWindows[count],
-                                                          &rcDmg);
+                                                          &TransDamage);
+            IntCompositionAddDamage(&Damage, &TransDamage, TRUE);
             if (TransAlpha < 255)
             {
                 g_DwmFrameWindows[count].Alpha =
@@ -6061,20 +6409,23 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         if (IntCompositionPublishShown(w, &e->Redirect, DCompFlags, &g_DwmFrameWindows[count], &shapeRectCount))
         {
             ReadyDamage = TRUE;
-            RECTL_bUnionRect(&rcDmg, &rcDmg, &Shown);
+            IntCompositionAddDamage(&Damage, &Shown, !e->Shadowless);
         }
         g_DwmFrameWindows[count].BackdropGlass =
             AtomDwmBackdropGlass != 0 ? (ULONG)(ULONG_PTR)UserGetProp(w, AtomDwmBackdropGlass, FALSE) : 0;
         {
             ULONG PublicType = (ULONG)IntCompositionFrameProperty(w, AtomDwmSystemBackdropType);
-            BOOLEAN ExplicitPublic = (PublicType >= DWM_BACKDROP_MAIN &&
-                                      PublicType <= DWM_BACKDROP_TABBED) ||
-                                     (PublicType == 0 &&
-                                      IntCompositionFrameProperty(w, AtomDwmMicaEffect) != 0);
+            BOOLEAN ExplicitPublic = PublicType >= DWM_BACKDROP_MAIN && PublicType <= DWM_BACKDROP_TABBED;
+            BOOLEAN ClientAlpha = (g_DwmFrameWindows[count].LayerFlags & DWM_WINDOW_CLIENT_ALPHA) != 0;
             BOOLEAN SheetOfGlass = AtomDwmSheetOfGlass != 0 &&
                                    UserGetProp(w, AtomDwmSheetOfGlass, FALSE) != NULL;
             ULONG EffectiveType = IntCompositionEffectiveBackdropType(w);
 
+            if (g_DwmFrameWindows[count].CaptionColor == DWM_COLOR_NONE)
+            {
+                g_DwmFrameWindows[count].CaptionColor =
+                    (g_DwmFrameWindows[count].LayerFlags & DWM_WINDOW_DARK) ? RGB(0, 0, 0) : RGB(255, 255, 255);
+            }
             if (EffectiveType == 0 && PublicType != DWM_BACKDROP_NONE &&
                 NoRedirection &&
                 (g_DwmFrameWindows[count].ChromeFlags & DWM_CHROME_HAS_CAPTION) &&
@@ -6144,7 +6495,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
                 }
 
                 RegionValue = IntCompositionFrameProperty(w, AtomDwmBackdropRegion);
-                if (ExplicitPublic && SheetOfGlass)
+                if (ExplicitPublic && (SheetOfGlass || ClientAlpha))
                 {
                     g_DwmFrameWindows[count].BackdropRegion = DWM_BACKDROP_REGION_WINDOW;
                 }
@@ -6174,11 +6525,39 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         IntCompositionReadFrameExtension(w, &g_DwmFrameWindows[count]);
         IntCompositionCaptionCache(&e->FrontCaption, Held, e->Redirect.Generation,
                                    &g_DwmFrameWindows[count]);
+        {
+            DWM_WIN *Restored = &g_DwmRestoredWindows[e - g_Redirects];
+
+            if (!(w->style & WS_MINIMIZE) && (w->style & WS_VISIBLE) && !Held)
+            {
+                *Restored = g_DwmFrameWindows[count];
+                Restored->x = w->rcWindow.left;
+                Restored->y = w->rcWindow.top;
+            }
+            else if (HiddenMinimized && g_DwmFrameWindows[count].AnimFlags == 0 &&
+                     Restored->WindowHandle == g_DwmFrameWindows[count].WindowHandle &&
+                     Restored->cx == g_DwmFrameWindows[count].cx && Restored->cy == g_DwmFrameWindows[count].cy)
+            {
+                IntCompositionRestoreLook(&g_DwmFrameWindows[count], Restored);
+                if (IntPreviewIsOf(w))
+                {
+                    g_DwmFrameWindows[count].x = Restored->x;
+                    g_DwmFrameWindows[count].y = Restored->y;
+                }
+            }
+        }
         if (e->Redirect.FrontGlobalShare != 0)
         {
             SURFACE_ShareLockByPointer(e->Redirect.psurfFront);
             g_DwmFrameSurfaceRefs[g_DwmFrameSurfaceRefCount++] =
                 e->Redirect.psurfFront;
+        }
+        {
+            BOOL Shadowless = !(g_DwmFrameWindows[count].LayerFlags & DWM_WINDOW_NC_SHADOW);
+
+            if (Shadowless != e->Shadowless)
+                IntCompositionAddDamage(&Damage, &Shown, TRUE);
+            e->Shadowless = Shadowless;
         }
         count++;
 
@@ -6192,9 +6571,9 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
             if (VirtBounds.left <= w->rcWindow.left && VirtBounds.top <= w->rcWindow.top &&
                 VirtBounds.right >= w->rcWindow.left + e->Redirect.FrontCx &&
                 VirtBounds.bottom >= w->rcWindow.top + e->Redirect.FrontCy)
-                RECTL_bUnionRect(&rcDmg, &rcDmg, &VirtBounds);
+                IntCompositionAddDamage(&Damage, &VirtBounds, !e->Shadowless);
             else
-                RECTL_bUnionRect(&rcContent, &rcContent, &VirtBounds);
+                IntCompositionAddDamage(&Damage, &VirtBounds, FALSE);
         }
 
         /* A publication alone replaces only the client layer; the frame,
@@ -6217,12 +6596,12 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
                 Bounds.top = Shown.top + e->Redirect.DxClientY;
                 Bounds.right = Bounds.left + (LONG)DxDrawWidth;
                 Bounds.bottom = Bounds.top + (LONG)DxDrawHeight;
-                RECTL_bUnionRect(&rcContent, &rcContent, &Bounds);
+                IntCompositionAddDamage(&Damage, &Bounds, FALSE);
             }
             else if (wasDamaged)
             {
                 RECTL Bounds = Shown;
-                PRECTL Damage = &rcDmg;
+                BOOL Shadow = !e->Shadowless;
 
                 /* BACK->FRONT already records the exact pixels published. A small
                  * GDI update must not invalidate its entire top-level window.
@@ -6234,10 +6613,10 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
                     /* Only a whole new front can show a window whose shadow is not composed yet. */
                     if (Bounds.left > 0 || Bounds.top > 0 ||
                         Bounds.right < e->Redirect.FrontCx || Bounds.bottom < e->Redirect.FrontCy)
-                        Damage = &rcContent;
+                        Shadow = FALSE;
                     RECTL_vOffsetRect(&Bounds, w->rcWindow.left, w->rcWindow.top);
                 }
-                RECTL_bUnionRect(Damage, Damage, &Bounds);
+                IntCompositionAddDamage(&Damage, &Bounds, Shadow);
             }
             if (wasDamaged)
             {
@@ -6306,18 +6685,18 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         Frame.ChromeWindow = (ULONGLONG)(ULONG_PTR)Read->Picture->Window;
         Frame.ChromeClient = Read->Picture->Client;
     }
-    Frame.DmgL = rcDmg.left;
-    Frame.DmgT = rcDmg.top;
-    Frame.DmgR = rcDmg.right;
-    Frame.DmgB = rcDmg.bottom;
-    Frame.ContentL = rcContent.left;
-    Frame.ContentT = rcContent.top;
-    Frame.ContentR = rcContent.right;
-    Frame.ContentB = rcContent.bottom;
+    Frame.Damage = Damage;
     Frame.BlurRectCount = blurRectCount;
     Frame.ShapeRectArrayBase = DWM_SHAPERECTARRAY_BASE;
     Frame.ShapeRectCount = shapeRectCount;
-    OutputBytes = shapeRectCount != 0 ? DWM_SHAPERECTARRAY_BASE + shapeRectCount * sizeof(RECTL) :
+    Frame.ThumbnailArrayBase = DWM_THUMBNAILARRAY_BASE;
+    Frame.ThumbnailCount = IntThumbnailPublish(g_DwmFrameThumbnails, RTL_NUMBER_OF(g_DwmFrameThumbnails));
+    ASSERT(Frame.ThumbnailCount <= DWM_MAX_THUMBNAILS);
+    IntPreviewPublish(&Frame.Preview);
+    IntMagnifyPublish(&Frame);
+    OutputBytes = Frame.ThumbnailCount != 0 ?
+                  DWM_THUMBNAILARRAY_BASE + Frame.ThumbnailCount * sizeof(DWM_THUMBNAIL) :
+                  shapeRectCount != 0 ? DWM_SHAPERECTARRAY_BASE + shapeRectCount * sizeof(RECTL) :
                                         DWM_BLURRECTARRAY_BASE + blurRectCount * sizeof(RECTL);
 
     _SEH2_TRY
@@ -6334,6 +6713,9 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
             RtlCopyMemory((PUCHAR)pUser + DWM_SHAPERECTARRAY_BASE,
                           g_DwmFrameShapeRects,
                           shapeRectCount * sizeof(RECTL));
+        if (Frame.ThumbnailCount != 0)
+            RtlCopyMemory((PUCHAR)pUser + DWM_THUMBNAILARRAY_BASE, g_DwmFrameThumbnails,
+                          Frame.ThumbnailCount * sizeof(DWM_THUMBNAIL));
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -6445,6 +6827,7 @@ IntCompositionDwmTeardown(VOID)
     while (!IsListEmpty(&g_ChromeReads))
         IntCompositionCompleteChrome(CONTAINING_RECORD(g_ChromeReads.Flink, DWM_CHROME_READ, Link), FALSE);
     IntCompositionKeepChrome(NULL);
+    IntMagnifyOnTeardown();
     g_DwmOutputOccluded = FALSE;
     IntCompositionUpdateCursorSuppression(FALSE);
     g_DwmScreenMirror = FALSE;
@@ -6526,6 +6909,8 @@ IntCompositionCleanupProcess(_In_ PEPROCESS Process)
         IntCompositionDamageWindow(Entry->Wnd);
     }
 
+    IntIconicOnProcessExit(Process);
+    IntMagnifyOnProcessExit(Process);
     IntCompositionOrphanDxPublications(Process);
     if (g_DwmProcess != Process)
         return;
@@ -8703,7 +9088,7 @@ IntCompositionSetEnabled(_In_ BOOL bEnable)
 
     if (bEnable)
     {
-        g_CompositionPositionDamageValid = FALSE;
+        g_CompositionPositionDamage.Count = 0;
         IntCompositionMarkDamage(TRUE);
     }
     else
@@ -8726,7 +9111,7 @@ IntCompositionSetEnabled(_In_ BOOL bEnable)
         }
         for (i = 0; i < COMPOSITION_MAX_GL; i++)
             g_GlWindows[i] = NULL;
-        g_CompositionPositionDamageValid = FALSE;
+        g_CompositionPositionDamage.Count = 0;
     }
 
     return STATUS_SUCCESS;

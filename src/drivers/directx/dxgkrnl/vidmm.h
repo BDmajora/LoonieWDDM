@@ -74,6 +74,13 @@ typedef struct _DXGKVMM_INVALID_RANGE
     BOOLEAN             Withheld;
 } DXGKVMM_INVALID_RANGE, *PDXGKVMM_INVALID_RANGE;
 
+/*
+ * VIDMM_MAX_SEGMENTS: maximum number of memory segments we support.
+ * The WDDM spec allows up to 16 segments (IDs 1..16).  We use this as
+ * the sanity cap when validating the miniport's NbSegments return value.
+ */
+#define VIDMM_MAX_SEGMENTS  16
+
 typedef struct _DXGKRNL_SEGMENT
 {
     /* 1-based segment ID, matching the WDDM convention. */
@@ -116,6 +123,9 @@ typedef struct _DXGKRNL_SEGMENT
      */
     LIST_ENTRY          AllocationList;
     RTL_RB_TREE         AllocationTree;
+
+    /* Protected by the adapter's NodePowerLock */
+    DXGKRNL_NODE_POWER  Power;
 
     /*
      * FAST_MUTEX serialising all segment-level operations.
@@ -451,8 +461,7 @@ typedef struct _DXGKVMM_ALLOCATION
      * the list because the owner is assigned after lifetime initialization. */
     BOOLEAN             ImplicitResidencyReference;
 
-    /* Evicted although a device references it; that device runs nothing until it is back.
-     * Protected by Adapter->MemorySwapLock. */
+    /* Evicted although a device references it, which runs nothing until it is back. Adapter->MemorySwapLock. */
     BOOLEAN             SwappedOut;
     LIST_ENTRY          SwappedOutEntry;
 
@@ -796,7 +805,6 @@ DxgkVidMmPrepareForLock(
     _In_ PDXGKVMM_ALLOCATION Allocation,
     _In_ PDXGKRNL_DEVICE Device);
 
-/* Brings back what the device references and then lets its waiting contexts run. */
 VOID
 DxgkVidMmQueueMemoryRestore(
     _In_ PDXGKRNL_DEVICE Device);

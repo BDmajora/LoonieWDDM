@@ -75,8 +75,7 @@ static VOID Expect(PCSTR Case, ULONG Source, D3DKMT_VIDPNSOURCEOWNER_TYPE Type, 
 #define IN_USE      STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE
 #define INVALID     STATUS_INVALID_PARAMETER
 
-/* Two devices, A and B, as Windows 11 answers them. A owns the source first, then A or B asks, then B asks for
- * exclusive ownership and gives back once, then A asks for exclusive ownership. */
+/* What Windows 11 answers; the last two columns are B asking for exclusive ownership and giving back, then A asking */
 static const struct
 {
     D3DKMT_VIDPNSOURCEOWNER_TYPE First, Second;

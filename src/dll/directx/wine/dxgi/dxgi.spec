@@ -6,6 +6,6 @@
 @ stdcall DXGIDeclareAdapterRemovalSupport()
 @ stdcall DXGIGetDebugInterface1(long ptr ptr)
 @ stdcall -private RosDxgiGetWindowAssociation(ptr ptr ptr)
-@ stdcall -private RosDxgiSetOutputOwned(ptr long long)
+@ stdcall -private RosDxgiSetOutputOwned(ptr long long ptr)
 @ stdcall -private RosDxgiCreateNullAdapter(ptr ptr)
 @ stdcall -private RosDxgiIsNullAdapter(ptr)

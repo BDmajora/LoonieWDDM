@@ -74,7 +74,6 @@ Run(ULONG Index, ULONGLONG Owner)
     Commit(Token, STATUS_SUCCESS);
 }
 
-/* Returns the retired packets as a mask */
 static ULONG
 Sweep(ULONG Fence)
 {

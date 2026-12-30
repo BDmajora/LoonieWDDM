@@ -8,6 +8,7 @@
 #define __MINGW_ATTRIB_UNUSED __attribute__((unused))
 #include "drivers/directx/dxgkrnl/vidsch.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 #define NODE_COUNT 2
 #define CLAIM_TOKEN 7

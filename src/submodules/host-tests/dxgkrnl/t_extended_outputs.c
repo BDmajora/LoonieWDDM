@@ -65,6 +65,7 @@ BOOLEAN DxgkAcquireKmdCall(PDXGKRNL_ADAPTER a) { Calls++; return TRUE; }
 VOID DxgkReleaseKmdCall(PDXGKRNL_ADAPTER a) { Calls--; }
 BOOLEAN DxgkCapsCoreInterfaceVersionAtLeast(ULONG Version, ULONG Level) { return TRUE; }
 VOID DxgkpLoadSourceGamma(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source, D3DKMDT_GAMMA_RAMP *Ramp) { }
+VOID DxgkGammaTimingsSet(PDXGKRNL_ADAPTER a, PDXGKP_VIDPN VidPn) { }
 UINT DxgkChildIntegratedDisplayOrientation(const ULONG *Uids, const UINT *Orientations, ULONG Count, ULONG Uid) { return 0; }
 BOOLEAN DxgkPresentDeferVisibility(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source) { return TRUE; }
 BOOLEAN DxgkpHasPrimaryScanout(PDXGKRNL_ADAPTER a) { return DXGK_CB_FULL(a, DxgkDdiSetVidPnSourceAddress) != NULL; }

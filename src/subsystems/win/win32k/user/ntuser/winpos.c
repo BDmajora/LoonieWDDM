@@ -1074,8 +1074,9 @@ UserHasWindowEdge(DWORD Style, DWORD ExStyle)
       return TRUE;
    if (ExStyle & WS_EX_DLGMODALFRAME)
       return TRUE;
+   /* Creating a window gives it both edges when it is neither a popup nor a child */
    if (ExStyle & WS_EX_STATICEDGE)
-      return FALSE;
+      return (ExStyle & WS_EX_WINDOWEDGE) != 0;
    if (Style & WS_THICKFRAME)
       return TRUE;
    Style &= WS_CAPTION;

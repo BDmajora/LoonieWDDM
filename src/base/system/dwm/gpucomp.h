@@ -11,6 +11,7 @@
 #include "gpuretry.h"
 
 struct _DWM_WIN;
+struct _DWM_MAGNIFICATION;
 
 typedef enum _DWM_GPU_RESULT
 {
@@ -65,6 +66,21 @@ void DwmGpuComposeCommitStableWindow(const struct _DWM_WIN *Window);
 BOOL DwmGpuComposeVisualTree(const struct _DWM_WIN *Window, BOOL Topmost,
                              LONG OriginX, LONG OriginY);
 
+#define DWM_PICTURE_WINDOW  0u
+#define DWM_PICTURE_ICONIC  1u
+#define DWM_PICTURE_PREVIEW 2u
+
+/* The thumbnails the windows of this frame show. The caller keeps them until the next frame. */
+void DwmGpuComposeSetThumbnails(const struct _DWM_THUMBNAIL *Thumbnails, ULONG Count);
+/* Draws a whole window for the thumbnails of it. Those it shows itself come first. */
+BOOL DwmGpuComposeThumbnailPicture(const struct _DWM_WIN *Window, const BYTE *Pixels, BOOL Changed);
+/* The bitmap a window supplied (Stamp not 0), or a stand-in with its icon */
+BOOL DwmGpuComposeHasIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle);
+BOOL DwmGpuComposeSetIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle,
+                        const ULONG *Pixels, ULONG *Scratch);
+BOOL DwmGpuComposePreview(const struct _DWM_WIN *Window, LONG OriginX, LONG OriginY);
+BOOL DwmGpuComposeThumbnails(const struct _DWM_WIN *Window, LONG OriginX, LONG OriginY);
+
 /* Blurs the frame behind Rect in place, on the GPU, with no readback. */
 BOOL DwmGpuComposeBlurRect(const RECT *Rect, ULONG Radius);
 
@@ -97,10 +113,18 @@ BOOL DwmGpuComposeSkipsOccludedFrame(BOOL NewFrame);
 BOOL DwmGpuComposeSupportsPointer(void);
 BOOL DwmGpuComposeHasPointerImage(void);
 BOOL DwmGpuComposeSetPointerImage(LONG Width, LONG Height, const ULONG *Image, const ULONG *Invert);
+void DwmGpuComposePlacePointer(const RECT *Rect);
 BOOL DwmGpuComposePointer(const RECT *Rect);
 
 /* Gives CDD a copy of the frame so far, for a screen read. */
 BOOL DwmGpuComposeMirror(HDC Screen, ULONG ReadRequest);
+/* NULL: the desktop is shown as it is */
+void DwmGpuComposeMagnify(const struct _DWM_MAGNIFICATION *Magnification, LONG OriginX, LONG OriginY);
+/* The next frame is drawn for a lens and never presented: every window goes to the canvas */
+void DwmGpuComposeForLens(BOOL Lens);
+BOOL DwmGpuComposeProtected(const struct _DWM_WIN *Window, LONG OriginX, LONG OriginY);
+/* Answers a lens with a part of the canvas, or without a picture */
+void DwmGpuComposeReadLens(const RECT *Part, ULONGLONG Request, BOOL Drawn);
 
 /* COMPLETE means presentation was accepted. DEFERRED means the output is
  * temporarily unavailable and GPU reads have completed, so client copies

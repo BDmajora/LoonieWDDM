@@ -31,6 +31,7 @@ void DwmDxSweepSurfaces(const DWM_WIN *Windows, ULONG Count);
 void DwmDxCleanupSurfaces(void);
 void DwmDxReleaseRedirectionMappings(void);
 BOOL DwmDxWaitForVBlank(void);
+void DwmDxFrameBegin(LONGLONG Start, ULONGLONG Period);
 
 #ifdef __cplusplus
 }

@@ -116,12 +116,12 @@ add_library(hostwdk_rt OBJECT ${HOSTWDK_DIR}/hostrt.c)
 hostwdk_flags(hostwdk_rt)
 
 # host_c_test(NAME <test name> SOURCE <test.c> [COMPONENT <target>] [INCLUDES <dirs>] [DEFINES <defs>] [OPTIONS <flags>] [LIBS <libs>]
-#             [SOURCES <more .c>] [TIMEOUT <seconds>])
+#             [SOURCES <more .c>] [ARGUMENTS <args>] [TIMEOUT <seconds>])
 # The test #includes the source it checks; routines it only references resolve to nothing and fault if called.
 # COMPONENT builds it with the include directories, definitions and precompiled headers of that target of the main build
 # (components.cmake).
 function(host_c_test)
-    cmake_parse_arguments(T "" "NAME;SOURCE;TIMEOUT;COMPONENT" "INCLUDES;DEFINES;OPTIONS;LIBS;SOURCES" ${ARGN})
+    cmake_parse_arguments(T "" "NAME;SOURCE;TIMEOUT;COMPONENT" "INCLUDES;DEFINES;OPTIONS;LIBS;SOURCES;ARGUMENTS" ${ARGN})
     if(T_COMPONENT)
         if(NOT T_COMPONENT IN_LIST HOSTWDK_COMPONENTS)
             message(FATAL_ERROR "hostwdk: ${T_NAME}: add ${T_COMPONENT} to components.cmake")
@@ -154,7 +154,7 @@ function(host_c_test)
     target_compile_options(${Target} PRIVATE ${T_OPTIONS})
     target_link_options(${Target} PRIVATE -no-pie -Wl,--unresolved-symbols=ignore-all)
     target_link_libraries(${Target} PRIVATE ${T_LIBS})
-    add_test(NAME ${T_NAME} COMMAND ${Target})
+    add_test(NAME ${T_NAME} COMMAND ${Target} ${T_ARGUMENTS})
     if(NOT T_TIMEOUT)
         set(T_TIMEOUT 60)
     endif()

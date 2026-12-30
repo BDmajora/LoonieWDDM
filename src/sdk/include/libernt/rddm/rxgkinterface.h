@@ -102,8 +102,7 @@ C_ASSERT(sizeof(RXGK_HDR10_METADATA) == 28);
 #define RXGK_PRESENT_HDR_METADATA_NONE      1U
 #define RXGK_PRESENT_HDR_METADATA_HDR10     2U
 
-/* RXGK_PRESENT_OVERLAYS.Flags: the flip waits for the vertical blank, and a
- * later flip of this kind that waits for the same one takes its place */
+/* The flip waits for the vertical blank, and a later one of this kind that waits for the same blank replaces it */
 #define RXGK_PRESENT_FLIP_REPLACEABLE       0x00000001U
 #define RXGK_PRESENT_FLIP_VALID_FLAGS       RXGK_PRESENT_FLIP_REPLACEABLE
 

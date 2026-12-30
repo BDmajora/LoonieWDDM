@@ -827,15 +827,20 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_media_CreateSwapChainForCompositio
         IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
     struct dxgi_factory *factory = impl_from_IDXGIFactoryMedia(iface);
+    HRESULT hr;
 
     TRACE("iface %p, device %p, surface %p, desc %p, output %p, swapchain %p.\n",
             iface, device, surface, desc, output, swapchain);
 
     /* TODO: YUV swap chains (DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO with a YUV format); they fail as invalid calls */
-    /* TODO: ResizeBuffers of a surface handle swap chain accepts DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO; it fails as an invalid call */
-    /* TODO: bind the swap chain to the composition surface object so that IDCompositionDevice::CreateSurfaceFromHandle can present it */
-    return dxgi_factory_create_composition_swapchain(&factory->IWineDXGIFactory_iface, device, desc,
+    hr = dxgi_factory_create_composition_swapchain(&factory->IWineDXGIFactory_iface, device, desc,
             DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO, output, swapchain);
+    if (SUCCEEDED(hr) && surface && FAILED(hr = dxgi_swapchain_bind_composition_surface(*swapchain, surface)))
+    {
+        IDXGISwapChain1_Release(*swapchain);
+        *swapchain = NULL;
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_media_CreateDecodeSwapChainForCompositionSurfaceHandle(

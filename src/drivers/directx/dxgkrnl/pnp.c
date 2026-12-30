@@ -586,7 +586,6 @@ DxgkpReportsConnectionChanges(
                DXGK_CB_FULL(Adapter, DxgkDdiQueryConnectionChange) != NULL);
 }
 
-/* Reads the monitor descriptors again and forgets the kept ones that differ */
 static BOOLEAN
 DxgkpReloadMonitorDescriptors(
     _In_ PDXGKRNL_ADAPTER Adapter,

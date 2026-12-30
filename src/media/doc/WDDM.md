@@ -89,6 +89,13 @@ Results, checks/failures. The number of checks varies with the calls recorded.
 | `colors` with driver version 3.1, option 30769 | 16551/0 | 1781956/20 | 1806042/0 |
 | `hdrgame` with driver version 3.1, option 31745 | 13489 / 0 | fails: HDR goes off in full screen | 17637/0 |
 | `borderless` with driver version 3.1, option 15361 | 4194/0 | n/a (the rule is that of Windows alone) | 121618/0 |
+| `composedowner`: a program asks for the monitor the compositor uses | 3054/0 | timeout | 695/0 |
+| `gamegamma`: gamma of full-screen games, option 31745 | 4074/0 | 1440/4 | 1306/0 |
+| `game12`: `borderless` with Direct3D 12, option 539665 | 20673/0 | 76444/11 | 393643/0 |
+| `gameformats`: which formats flip directly, Direct3D 11, option 15361 | 2470/0 | 2461/1 with 10 bits | 1142/0 |
+| `game12formats`: the same with Direct3D 12, option 539665 | 2845/0 | 1271/3 | 1654/0 |
+| `latency`: frames ahead of a game that waits for its turn, option 15361 | 3376/0 | 1858/1 | 2919/0 |
+| `latency12`, option 539665 | 4108/0 | no refresh count | 1664/0 |
 | host test `dxgkrnl.driver_start_rules`: which versions and caps are refused | n/a (host-native) | fails | passes |
 | host test `dxgkrnl.submit_during_reset`: an urgent packet waiting when a claim is given back | n/a (host-native) | 2 checks fail | passes |
 | `releases` and `desktop` with a Direct3D driver that refuses a device, option 1 | 508321/0, 455/0 | TIMEOUT | 7605/0, 108/0 |
@@ -134,6 +141,7 @@ Presentation:
 
 - `D3DKMTReleaseProcessVidPnSourceOwners` for a living process hides every lit source of the adapter, without a commit, when the process owns a source exclusively. A process that owns nothing, or only shared or emulated, causes no call, and a second release hides nothing. The desktop is back on every monitor within about 1.5 seconds.
 - An exclusive owner that destroys one of its primaries has to set a mode again; its flips return `STATUS_GRAPHICS_PRESENT_MODE_CHANGED` until then. So does the first flip of a new owner.
+- The compositor is a shared owner like any other: a program that asks for shared ownership of its monitor gets `STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE` (winetest `gdi32 driver`, 363/0, before 363/17).
 - A source has a normal owner and, apart from it, an emulated one. A shared owner yields to an exclusive one, not to another shared one. Without a path a source cannot be owned (`STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY`).
 - `D3DKMTPresent` refuses a flip with `RestrictVidPnSource`. LiberNT's own Direct3D and win32k use that combination, so LiberNT accepts it.
 
@@ -252,13 +260,19 @@ Direct3D driver (option 8192, `modules/rostests/wddm/umd`):
 
 Direct output of a borderless window, LiberNT's own design because Windows keeps the test GPU composed:
 
-- The compositor's source is lent to the device of a flip-model Direct3D 11 swap chain whose window covers the monitor with nothing above it (`IOCTL_RXGK_LENDSOURCE`, `DWM_ROUTINE_DIRECTOUTPUT`). There is no mode change and the monitor never goes dark.
+- The compositor's source is lent to the device of a flip-model Direct3D 11 or Direct3D 12 swap chain whose window covers the monitor with nothing above it (`IOCTL_RXGK_LENDSOURCE`, `DWM_ROUTINE_DIRECTOUTPUT`). There is no mode change and the monitor never goes dark.
 - Presents at interval 1 to 4 and presents that may tear go to the driver, the latter with `FlipImmediate`, which a variable refresh rate needs. Every frame is published as well, so the compositor has it when it takes the monitor back.
 - The loan ends as soon as anything appears above the window, the window changes, or a program asks for the source.
+- 8-bit, 10-bit and FP16 frames qualify while their color space is the default of the format. The surfaces on the monitor are BGRA; a shader turns FP16 frames into sRGB. HDR10 color spaces and outputs in HDR stay with the compositor, which alone knows the white level of the desktop.
+- Direct3D 11 publishes 10-bit and FP16 frames as they are. Before, the driver flattened them to 8 bits, and nothing brighter than white reached the compositor.
+- A swap chain with a waitable object is held back to one frame ahead of the monitor, flipped directly or composed. A game that allows two frames gets one all the same.
+- DXGI and `DwmGetCompositionTimingInfo` read the refresh count from `D3DKMT_DEVICESTATE_PRESENT_DWM`. `D3DKMT_DEVICESTATE_PRESENT` describes the last present of the device that asks, and theirs presents nothing.
+- Gamma of a full-screen game goes through the compositor, which shows it as long as the game is in front. The driver gets the curve as `D3DDDI_GAMMARAMP_DXGI_1`, and an identity ramp of 256 entries when the game goes back to a window.
 
 Driver versions 2.2 to 3.2, set with the registry values `DriverVersion` and `InterfaceVersion` of the test driver. What follows depends on the version in `DXGK_DRIVERCAPS.WDDMVersion`, not on the interface:
 
 - From 2.4 on, exclusive full screen of a Direct3D game is only a name: the compositor keeps the output, the monitor stays in or out of HDR, and interval 0 gives no immediate flips. LiberNT leaves HDR alone in the same way, but lets the game own the output while HDR is off, because its frames then reach the monitor sooner.
+- A Direct3D 12 game never owns the output, not even with a driver of 2.3: its buffers are no primaries, and full screen is a window that covers the monitor. LiberNT does the same.
 - From 2.5 on, a driver that sets both `HdrFP16ScanoutSupport` and `HdrARGB10ScanoutSupport` is refused with code 43 and `STATUS_INVALID_PARAMETER`.
 - From 2.5 on, `DxgkDdiSetTargetAdjustedColorimetry` is called again for every active monitor after each mode set. Windows repeats the call up to four times; LiberNT makes it once.
 - At 3.1, no mode is set on any monitor when `DxgkDdiUpdateMonitorLinkInfo` is missing (which version starts this is not measured). At 3.2, such a driver is refused with code 43 and `STATUS_REVISION_MISMATCH` (reason 19, `StartAdapter_DxgkDdiUpdateMonitorLinkInfoIsNull`), whether or not it has the feature interface; with the call it starts, also without that interface (test driver value `LinkInfo`). LiberNT refuses at 3.2 as well and lights the monitors of older drivers.
@@ -302,7 +316,6 @@ Synchronization objects:
 
 ### Open
 
-- A program that asks for shared ownership of a monitor the compositor uses gets `STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE` on Windows (winetest `gdi32 driver`, 365/0 there, 363/17 on LiberNT); on the test GPU, where the compositor holds nothing, it succeeds, also with a Direct3D driver (`answers` with option 15361). LiberNT allows it everywhere, because `dxgi` sets the gamma ramp of a composed full-screen game that way. Gamma needs a path through the compositor first.
 - `Procedural` is never set for a pointer that a program moved: `DrvMovePointer` does not tell the two apart.
 - When one monitor of a clone is unplugged, Windows brings the displays of other adapters back: in the layout it remembers for the monitors that are left, or else to the right of the desktop. When the monitor returns, they leave again. LiberNT shows them again only when the desktop is extended.
 - A clone supplied from the second source keeps that source; Windows moves it to the first one.
@@ -319,7 +332,9 @@ Synchronization objects:
 - A flip whose vertical blank never comes is copied to the shared primary after two seconds. Windows resets the GPU.
 - Overlays at interval 0 with several planes, `D3DKMTPresentMultiPlaneOverlay` and its second version, and planes at interval 0 from different devices are not measured.
 - `FlipImmediateNoTearing` belongs to drivers of WDDM 2.6 and is not measured.
-- Direct output is missing for Direct3D 12 swap chains (the test GPU has no Direct3D 12 driver to test it with), for 10-bit and FP16 chains, for turned monitors, and for frames at interval 0 that may not tear. These stay composed.
+- Direct output is missing for turned monitors (Windows composes these too unless the game turns its frames itself), for outputs in HDR, and for frames at interval 0 that may not tear. These stay composed.
+- Direct3D 11 games on the test GPU stop Windows with 0x119, first parameter 0xD, when the options of the Direct3D 12 driver are set (cause unknown, INFO_NEEDED). The two are tested separately.
+- Windows counts next to no refreshes of the test GPU and shows a game none, so the refresh count and the frames ahead of a directly flipped game are checked on LiberNT only.
 
 ## Order
 
@@ -335,6 +350,65 @@ Synchronization objects:
 ## Needed from the kernel
 
 Not measured yet. Each step starts by listing the kernel interfaces its module calls, so that work on the new kernel and on WDDM can agree on them before either side changes one.
+
+## PCI Express, power and DMA remapping (measured on Windows 11)
+
+The test GPU sits behind a real PCI Express root port here (`device/pciecard.c`), with a Resizable BAR capability, MSI-X, power management and, when asked for, a VT-d IOMMU of the emulator in front of it.
+
+### Resizable BAR
+
+- The PCI driver offers the sizes a card supports and the graphics kernel asks for the largest one that the port and the driver accept ([Resizable BAR support](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/resizable-bar-support)). Host tests: `pci.resizable_bar`, `dxgkrnl.driver_start_rules`.
+- Difference: a card that shows the boot screen grows only when its BAR keeps its address.
+
+### Interrupts
+
+- MSI-X vectors are routed to the driver as on Windows (test `messages`).
+
+### Power at run time
+
+- Engines and memory are power components of the adapter. An engine loses power when it has nothing to do, memory when nothing is placed in it, and work waits until the driver has its power back (`nodepower.c`, `nodepower_core.c`, test `components`, host test `dxgkrnl.node_power`).
+- With the options `POWER` and `D3`, Windows also takes the whole card to D3 when it is idle and has no monitor. TODO: LiberNT does not.
+- LiberNT never asks query 9 and never calls `DxgkDdiSetPowerPState`. It continues without power management when a driver refuses the component queries; Windows does not start such a driver.
+
+### Settings lost with the power
+
+`TESTGPU_LOSE_SETTINGS=1` lets the card forget its BARs and PCI Express controls when it leaves D3, as a card without `No_Soft_Reset` does.
+
+- Windows writes the BARs, then the command register without bus mastering, then the device control register, then the command register again. Of the device control register it sets only the payload size: a card that the firmware had set to 5936 ends with 2830, its reset value plus the payload size. Link control, device control 2 and link control 2 are not written.
+- LiberNT restores all four controls and the latency limits, when a running device leaves D3 (`drivers/bus/pci/express.c`, host test `pci.express_state`). When a device is started again, both systems set only the payload size. Windows raised port and card to the 256 bytes that both support; LiberNT keeps the size of the port, which was 128 here, and sets the card to it. TODO: the L1 PM substates.
+
+### DMA remapping
+
+- From interface 2.9 on, a driver states how much physical memory it reaches (query 34) and whether it wants remapped addresses (query 35), right before `DxgkDdiStartDevice`. A driver that reaches less than the machine has needs remapping or gets code 43 ([IOMMU DMA remapping](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iommu-dma-remapping)).
+- With remapping the card sees logical addresses only: everything it reaches (backing memory, DMA buffers, fence pages, page tables, the saved boot picture) is mapped in a domain of its own. An aperture is filled with `DXGK_OPERATION_MAP_APERTURE_SEGMENT2`: one contiguous range with remapping, a page list without.
+- LiberNT: `remap.c` and `remap_core.c`, host test `dxgkrnl.remap`. The IOMMU of the emulator confirmed that translation was on.
+- Differences: no fault reporting (Windows stops with 0xE6 at an illegal access), no identity ranges, no interrupt remapping. These need the kernel's IOMMU provider.
+
+### Removal
+
+- Windows closes the display device before the driver is stopped and never opens it again in between. win32k could reopen it during an update pass. The device name now stays taken until the removal ends or is cancelled (host test `win32k.removed_display_in_use`).
+- Memory whose destruction was put off used to keep the driver from being stopped: eviction refused allocations that were being destroyed, `DxgkDdiStopDevice` was left out and the card's registers were unmapped under a running driver, bugcheck 0x1E. The stop now evicts these too (`dxgkrnl.stop_evicts_destroyed`).
+- Memory destroyed during a change of the monitor power stayed until the adapter stopped. The worker now waits for the change or the reset to end (`dxgkrnl.destroy_during_monitor_power`).
+
+### Results
+
+Checks / failures. The counts differ because the tests check every call of a trace.
+
+| Test | Windows 11 | LiberNT before | LiberNT after |
+|---|---|---|---|
+| `window` (Resizable BAR) | 19 / 0 | 19 / 2 | 19 / 0 |
+| `messages` (MSI-X) | 247 / 0 | 239 / 0 | 239 / 0 |
+| `components` (run-time power) | 1638102 / 0 | no end | 2735356 / 0 |
+| `remapping`, 32-bit card behind an IOMMU | 185 / 0 | 128 / 7 | 136 / 0 |
+| `remapping`, 47-bit card behind an IOMMU | 176 / 0 | not run | 130 / 0 |
+| `memory`, `virtual` with remapping | 355 / 0, 1499 / 0 | not run | 946 / 0, 1374 / 0 |
+| `remapping`, 32-bit card without an IOMMU | 4 / 0 | 5 / 2 | 4 / 0 |
+| `partly` (display off the desktop, then card disabled) | 38230 / 0 | not run | 2631 / 0 |
+| `power`, `disabled`, 24 rounds | not run in a row | bugcheck 0x1E | 0 failures |
+| `disabled`, `power`, card forgets its settings in D3 | `disabled` 21364 / 0 | not run | 5693 / 0, 2626 / 0 |
+| `win32k.removed_display_in_use` | n/a (host-native) | 4 failures | passes |
+| `dxgkrnl.stop_evicts_destroyed` | n/a (host-native) | 3 failures | passes |
+| `dxgkrnl.destroy_during_monitor_power` | n/a (host-native) | 2 failures | passes |
 
 ## What a virtual machine cannot show
 

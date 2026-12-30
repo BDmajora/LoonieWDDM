@@ -72,7 +72,6 @@ static void CheckPatches(const CALLS *Calls)
     }
 }
 
-/* The fences of a node only grow, and every submission completes */
 static void test_order(const GPU *Gpu, ULONG Node)
 {
     ULONG Index, Fence = 0, Submitted = 0, Completed = 0;
@@ -217,9 +216,7 @@ static void test_preemption(const GPU *Gpu)
     DestroyClient(&High);
 }
 
-/* One job that takes longer than the timeout, with nothing else to run. It yields when asked, but only a GPU with
- * engine resets is asked to; there it is submitted again until it is done. Windows 11 still resets the engine at
- * some of these preemptions, at the 7th to the 35th in eight runs */
+/* Windows 11 still resets the engine at some of these preemptions, at the 7th to the 35th in eight runs */
 static void test_slow(const GPU *Gpu)
 {
     const TESTGPU_TRACE_RECORD *Record;
@@ -409,7 +406,6 @@ static NTSTATUS DestroySync(D3DKMT_HANDLE Sync)
     return D3DKMTDestroySynchronizationObject(&Destroy);
 }
 
-/* One device creates the object, another one of the process uses it, and the work of the two is ordered by it */
 static void test_other_device(const GPU *Gpu, D3DDDI_SYNCHRONIZATIONOBJECT_TYPE Type, BOOL Shared)
 {
     D3DKMT_CREATESYNCHRONIZATIONOBJECT2 Create = {0};
@@ -450,7 +446,6 @@ static void test_other_device(const GPU *Gpu, D3DDDI_SYNCHRONIZATIONOBJECT_TYPE 
         ok(Status == STATUS_SUCCESS, "Type %d (shared %d): the maker's wait returned %08lx\n", Type, Shared, Status);
     }
 
-    /* A wait is only taken after the signal it waits for was queued */
     Status = WaitSync(&User, Handle, 1);
     ok(Status == (Type == D3DDDI_FENCE ? STATUS_INVALID_PARAMETER : STATUS_UNSUCCESSFUL),
        "Type %d (shared %d): waiting before the signal returned %08lx\n", Type, Shared, Status);
@@ -485,7 +480,6 @@ static void test_other_device(const GPU *Gpu, D3DDDI_SYNCHRONIZATIONOBJECT_TYPE 
     Idle(&Maker);
     DestroyClient(&Maker);
 
-    /* The device is gone, its objects are not */
     Status = SignalSync(&User, Create.hSyncObject, 3);
     ok(Status == STATUS_SUCCESS, "Type %d (shared %d): signalling without the maker returned %08lx\n", Type, Shared, Status);
     Status = WaitSync(&User, Handle, 3);

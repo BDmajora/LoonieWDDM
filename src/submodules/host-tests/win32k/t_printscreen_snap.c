@@ -76,6 +76,30 @@ IntCompositionPrepareScreenReadFromSnap(_In_opt_ HDC hDC)
     PrepareCallOrder = ++CallSeq;
 }
 
+PWND FASTCALL
+UserGetAncestor(PWND Window, UINT Type)
+{
+    UNREFERENCED_PARAMETER(Type);
+    return Window;
+}
+
+DWORD FASTCALL
+IntGetWindowDisplayAffinity(PWND Window)
+{
+    UNREFERENCED_PARAMETER(Window);
+    return WDA_NONE;
+}
+
+HDC
+UserCaptureScreen(_In_ HDC hdcSrc, _In_ INT x, _In_ INT y, _In_ INT cx, _In_ INT cy,
+                  _Outptr_result_maybenull_ PREGION *Protected)
+{
+    HOST_CHECK(hdcSrc == FakeScreenDc && x == -1920 && y == 0 && cx == 3840 && cy == 1080);
+    HOST_CHECK(BitBltCallOrder == 0);
+    *Protected = NULL;
+    return NULL;
+}
+
 HBITMAP APIENTRY
 NtGdiCreateCompatibleBitmap(HDC hDC, INT Width, INT Height)
 {

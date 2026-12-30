@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <ddraw.h>
 
-/* As many pictures as one line of the log covers */
 #define PICTURES 64
 
 static UINT count_lines(const char *program)

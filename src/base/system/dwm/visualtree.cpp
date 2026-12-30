@@ -8,13 +8,16 @@
 #include <ntstatus.h>
 #define WIN32_NO_STATUS
 #include <windows.h>
+#include <assert.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <libernt/dwmframe.h>
 #include <libernt/ntdcomp.h>
+#include <dcomptypes.h>
 
 #include "visualtree.h"
+#include "gpueffect.h"
 #include "dcompdetach.h"
 
 extern "C" DWORD_PTR NTAPI NtUserCallOneParam(DWORD_PTR Param, DWORD Routine);
@@ -24,6 +27,8 @@ namespace
 
 const FLOAT kPi = 3.14159265358979323846f;
 const ULONG kMaxVisualDepth = 64;
+const ULONG kMaxTransformDepth = 16;
+const ULONG kInherit = 0xffffffff;
 
 struct Matrix4x4
 {
@@ -144,9 +149,9 @@ struct DCompResource
     FLOAT SizeX, SizeY;
     FLOAT Opacity;
     BOOL Visible;
-    ULONG OpacityMode;
     ULONG CompositeMode;
     ULONG InterpolationMode;
+    ULONG BorderMode;
     UINT *Children;
     ULONG ChildCount;
     ULONG ChildCapacity;
@@ -154,6 +159,7 @@ struct DCompResource
     UINT ClipRef;
     UINT TransformRef;
     UINT EffectRef;
+    UINT TransformParentRef;
     BOOL HasInlineClip;
     FLOAT InlineClip[4];
     UINT InlineTransformCount;
@@ -175,16 +181,13 @@ struct DCompResource
     /* The input sink of a visual */
     ULONGLONG InputSink;
 
-    /* RectangleClip fields */
-    FLOAT ClipRect[4];
-    FLOAT ClipRadii[8];
+    /* DCOMP_PARAM_* of visuals, clips, transforms and effects */
+    UINT *Parameters;
+    UINT ParameterCount;
 
-    /* Transform2D / 3D fields */
-    FLOAT Matrix[16];
-    UINT Tr2DKind;
-    FLOAT Tr2DParams[4];
-    UINT TrGroupCount;
-    UINT TrGroupMembers[16];
+    /* The members of a transform group and the inputs of an effect */
+    UINT *List;
+    UINT ListCount;
 
     /* EffectGroup fields */
     FLOAT EffectOpacity;
@@ -220,6 +223,8 @@ struct DCompSurfaceEntry
     BOOL HasData;
     BOOL HasRetained;
     BOOL Destroyed;
+    BOOL Orphaned;        /* its producer is gone, but a composition surface still shows the last picture */
+    ULONGLONG BoundToken; /* the composition surface it is bound to */
     ULONGLONG PendingReleaseUpdateId;
 };
 
@@ -285,7 +290,10 @@ DCompChannel *EnsureChannel(UINT ChannelId)
 void FreeResource(DCompResource *Res)
 {
     free(Res->Children);
-    Res->Children = NULL;
+    free(Res->Parameters);
+    free(Res->List);
+    Res->Children = Res->Parameters = Res->List = NULL;
+    Res->ParameterCount = Res->ListCount = 0;
     Res->ChildCount = Res->ChildCapacity = 0;
 }
 
@@ -337,82 +345,139 @@ DCompResource *CreateResource(DCompChannel *Ch, UINT InternalId, UINT Type)
     Res->Type = Type;
     Res->Opacity = 1.0f;
     Res->Visible = TRUE;
-    Res->InterpolationMode = 1;
-    Res->ClipRect[0] = -16777216.0f;
-    Res->ClipRect[1] = -16777216.0f;
-    Res->ClipRect[2] = 16777216.0f;
-    Res->ClipRect[3] = 16777216.0f;
-    Res->Matrix[0] = Res->Matrix[5] = Res->Matrix[10] = Res->Matrix[15] = 1.0f;
+    Res->CompositeMode = Res->InterpolationMode = Res->BorderMode = kInherit;
     Res->EffectOpacity = 1.0f;
     Res->EffectSaturation = 1.0f;
     return Res;
 }
 
-void RebuildTransform2D(DCompResource *Res)
+FLOAT Parameter(const DCompResource *Res, UINT Index)
 {
-    FLOAT A[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-    FLOAT P0 = Res->Tr2DParams[0];
-    FLOAT P1 = Res->Tr2DParams[1];
-    FLOAT P2 = Res->Tr2DParams[2];
-    FLOAT P3 = Res->Tr2DParams[3];
+    return Index < Res->ParameterCount ? BitsToFloat(Res->Parameters[Index]) : 0.0f;
+}
 
-    switch (Res->Tr2DKind)
+UINT ParameterValue(const DCompResource *Res, UINT Index, UINT Missing)
+{
+    return Index < Res->ParameterCount ? Res->Parameters[Index] : Missing;
+}
+
+BOOL SetParameters(DCompResource *Res, UINT First, UINT Count, const UINT *Values)
+{
+    if (Count == 0 || Count > DCOMP_MAX_PARAMETERS || First > DCOMP_MAX_PARAMETERS - Count)
+        return FALSE;
+    if (First + Count > Res->ParameterCount)
     {
-        case DCOMP_TR2D_KIND_TRANSLATE:
-            A[4] = P0;
-            A[5] = P1;
-            break;
-        case DCOMP_TR2D_KIND_SCALE:
-            A[0] = P0;
-            A[3] = P1;
-            A[4] = P2 * (1.0f - P0);
-            A[5] = P3 * (1.0f - P1);
-            break;
-        case DCOMP_TR2D_KIND_ROTATE:
-        {
-            FLOAT Rad = P0 * (kPi / 180.0f);
-            FLOAT C = cosf(Rad), S = sinf(Rad);
-            A[0] = C;  A[1] = S;
-            A[2] = -S; A[3] = C;
-            A[4] = P1 - C * P1 + S * P2;
-            A[5] = P2 - S * P1 - C * P2;
-            break;
-        }
-        case DCOMP_TR2D_KIND_SKEW:
-        {
-            FLOAT Tx = tanf(P0 * (kPi / 180.0f));
-            FLOAT Ty = tanf(P1 * (kPi / 180.0f));
-            A[1] = Ty;
-            A[2] = Tx;
-            A[4] = -Tx * P3;
-            A[5] = -Ty * P2;
-            break;
-        }
-        default:
-            return;
+        UINT *Grown = (UINT *)realloc(Res->Parameters, (First + Count) * sizeof(UINT));
+        if (Grown == NULL)
+            return FALSE;
+        ZeroMemory(Grown + Res->ParameterCount, (First + Count - Res->ParameterCount) * sizeof(UINT));
+        Res->Parameters = Grown;
+        Res->ParameterCount = First + Count;
     }
-    Matrix4x4 M = MatFrom2D(A);
-    memcpy(Res->Matrix, M.M, sizeof(Res->Matrix));
+    memcpy(&Res->Parameters[First], Values, Count * sizeof(UINT));
+    return TRUE;
+}
+
+void SetList(DCompResource *Res, UINT Count, const UINT *Members)
+{
+    UINT *List = NULL;
+
+    if (Count != 0)
+    {
+        List = (UINT *)malloc(Count * sizeof(UINT));
+        if (List == NULL)
+            Count = 0;
+        else
+            memcpy(List, Members, Count * sizeof(UINT));
+    }
+    free(Res->List);
+    Res->List = List;
+    Res->ListCount = Count;
+}
+
+/* The rotation of a row vector around an axis that need not be normal */
+Matrix4x4 MatRotate(FLOAT Degrees, FLOAT X, FLOAT Y, FLOAT Z)
+{
+    Matrix4x4 R = MatIdentity();
+    FLOAT Length = sqrtf(X * X + Y * Y + Z * Z);
+    FLOAT Angle = Degrees * (kPi / 180.0f);
+    FLOAT C = cosf(Angle), S = sinf(Angle);
+
+    if (!(Length > 0.0f))
+    {
+        R.M[0] = R.M[5] = R.M[10] = 0.0f;
+        return R;
+    }
+    X /= Length;
+    Y /= Length;
+    Z /= Length;
+    R.M[0] = C + X * X * (1.0f - C);
+    R.M[1] = X * Y * (1.0f - C) + Z * S;
+    R.M[2] = X * Z * (1.0f - C) - Y * S;
+    R.M[4] = X * Y * (1.0f - C) - Z * S;
+    R.M[5] = C + Y * Y * (1.0f - C);
+    R.M[6] = Y * Z * (1.0f - C) + X * S;
+    R.M[8] = X * Z * (1.0f - C) + Y * S;
+    R.M[9] = Y * Z * (1.0f - C) - X * S;
+    R.M[10] = C + Z * Z * (1.0f - C);
+    return R;
+}
+
+Matrix4x4 MatAround(const Matrix4x4 &M, FLOAT X, FLOAT Y, FLOAT Z)
+{
+    return MatMul(MatMul(MatTranslate(-X, -Y, -Z), M), MatTranslate(X, Y, Z));
 }
 
 Matrix4x4 EvaluateTransformMatrix(DCompChannel *Ch, const DCompResource *Res, ULONG Depth)
 {
-    if (Res == NULL || Depth >= 8)
-        return MatIdentity();
-    if (Res->Type == DCOMP_RESOURCE_TRANSFORM_2D && Res->TrGroupCount > 0)
+    FLOAT P[DCOMP_PARAM_TRANSFORM_COUNT - DCOMP_PARAM_TRANSFORM_VALUES];
+    Matrix4x4 R = MatIdentity();
+
+    if (Res == NULL || Depth >= kMaxTransformDepth)
+        return R;
+    for (UINT i = 0; i < ARRAYSIZE(P); ++i)
+        P[i] = Parameter(Res, DCOMP_PARAM_TRANSFORM_VALUES + i);
+    switch (ParameterValue(Res, DCOMP_PARAM_TRANSFORM_KIND, 0))
     {
-        Matrix4x4 Acc = MatIdentity();
-        for (UINT i = 0; i < Res->TrGroupCount && i < 16; ++i)
-        {
-            const DCompResource *Member = FindResource(Ch, Res->TrGroupMembers[i]);
-            if (Member != NULL && Member->Type == DCOMP_RESOURCE_TRANSFORM_2D)
-                Acc = MatMul(Acc, EvaluateTransformMatrix(Ch, Member, Depth + 1));
-        }
-        return Acc;
+        case DCOMP_TRANSFORM_MATRIX:
+            return MatFrom2D(P);
+        case DCOMP_TRANSFORM_TRANSLATE:
+            return MatTranslate(P[0], P[1], 0.0f);
+        case DCOMP_TRANSFORM_SCALE:
+            R.M[0] = P[0];
+            R.M[5] = P[1];
+            return MatAround(R, P[2], P[3], 0.0f);
+        case DCOMP_TRANSFORM_ROTATE:
+            return MatAround(MatRotate(P[0], 0.0f, 0.0f, 1.0f), P[1], P[2], 0.0f);
+        case DCOMP_TRANSFORM_SKEW:
+            R.M[4] = tanf(P[0] * (kPi / 180.0f));
+            R.M[1] = tanf(P[1] * (kPi / 180.0f));
+            return MatAround(R, P[2], P[3], 0.0f);
+        case DCOMP_TRANSFORM_MATRIX_3D:
+            memcpy(R.M, P, sizeof(R.M));
+            return R;
+        case DCOMP_TRANSFORM_TRANSLATE_3D:
+            return MatTranslate(P[0], P[1], P[2]);
+        case DCOMP_TRANSFORM_SCALE_3D:
+            R.M[0] = P[0];
+            R.M[5] = P[1];
+            R.M[10] = P[2];
+            return MatAround(R, P[3], P[4], P[5]);
+        case DCOMP_TRANSFORM_ROTATE_3D:
+            return MatAround(MatRotate(P[0], P[1], P[2], P[3]), P[4], P[5], P[6]);
+        case DCOMP_TRANSFORM_GROUP:
+        case DCOMP_TRANSFORM_GROUP_3D:
+            for (UINT i = 0; i < Res->ListCount; ++i)
+            {
+                const DCompResource *Member = FindResource(Ch, Res->List[i]);
+                if (Member != NULL && (Member->Type == DCOMP_RESOURCE_TRANSFORM_2D ||
+                                       Member->Type == DCOMP_RESOURCE_TRANSFORM_3D))
+                    R = MatMul(R, EvaluateTransformMatrix(Ch, Member, Depth + 1));
+            }
+            return R;
+        default:
+            return R;
     }
-    Matrix4x4 R;
-    memcpy(R.M, Res->Matrix, sizeof(R.M));
-    return R;
 }
 
 void CancelTargetAnimations(DCompChannel *Ch, UINT TargetId, UINT PropMin, UINT PropMax)
@@ -511,18 +576,51 @@ DCompSurfaceEntry *EnsureSurface(ULONGLONG Token)
     return S;
 }
 
+/* The surface with the picture of a surface resource */
+const DCompSurfaceEntry *ShownSurface(const DCompResource *Res)
+{
+    const DCompSurfaceEntry *Shown = NULL;
+
+    if (Res == NULL || Res->Type != DCOMP_RESOURCE_SURFACE)
+        return NULL;
+    if (Res->SurfaceToken != 0)
+        Shown = FindSurface(Res->SurfaceToken);
+    for (ULONG i = 0; Res->SharedToken != 0 && i < g_Tree.SurfaceCount; ++i)
+    {
+        const DCompSurfaceEntry *S = &g_Tree.Surfaces[i];
+        if (S->BoundToken == Res->SharedToken && (S->HasData || S->HasRetained) && !S->Destroyed &&
+            (Shown == NULL || Shown->Orphaned))
+            Shown = S;
+    }
+    return Shown != NULL && (Shown->HasData || Shown->HasRetained) && !Shown->Destroyed ? Shown : NULL;
+}
+
+BOOL IsBoundTokenShown(ULONGLONG Token)
+{
+    for (ULONG c = 0; c < g_Tree.ChannelCount; ++c)
+        for (ULONG r = 0; r < g_Tree.Channels[c].Count; ++r)
+            if (g_Tree.Channels[c].Resources[r].Type == DCOMP_RESOURCE_SURFACE &&
+                g_Tree.Channels[c].Resources[r].SharedToken == Token)
+                return TRUE;
+    return FALSE;
+}
+
 void ApplySurfaceUpdate(const DWM_DCOMP_SURFACE_UPDATE_RECORD *Rec)
 {
     DCompSurfaceEntry *S = EnsureSurface(Rec->SurfaceToken);
     if (S == NULL)
         return;
+    S->BoundToken = Rec->BoundToken;
 
     if (Rec->Flags & DWM_DCOMP_SURFACE_DESTROYED)
     {
-        S->Destroyed = TRUE;
+        S->Orphaned = S->BoundToken != 0 && (S->HasData || S->HasRetained) && IsBoundTokenShown(S->BoundToken) &&
+                      DwmD3dVisualRetainSurface(S->Desc.SurfaceToken, S->Desc.SurfaceToken);
+        S->Destroyed = !S->Orphaned;
         S->PendingReleaseUpdateId = Rec->UpdateId ? Rec->UpdateId : (S->HasData ? S->Desc.UpdateId : 0);
         S->HasData = FALSE;
-        S->HasRetained = FALSE;
+        S->HasRetained = S->Orphaned;
+        S->Desc.GlobalShare = 0;
         return;
     }
 
@@ -633,10 +731,15 @@ void ApplyCommands(DCompChannel *Ch, const BYTE *Data, ULONG Bytes, ULONGLONG No
                     DCompResource *Res = FindResource(Ch, ResId);
                     if (Res != NULL)
                     {
-                        CancelTargetAnimations(Ch, ResId, DCOMP_ANIM_PROP_OFFSET_X, DCOMP_ANIM_PROP_OFFSET_Z);
-                        Res->OffsetX = BitsToFloat(Payload[0]);
-                        Res->OffsetY = BitsToFloat(Payload[1]);
-                        Res->OffsetZ = BitsToFloat(Payload[2]);
+                        FLOAT *Offsets[3] = {&Res->OffsetX, &Res->OffsetY, &Res->OffsetZ};
+                        UINT Changed = PayloadCount >= 4 ? Payload[3] : 0x7;
+                        for (UINT Axis = 0; Axis < ARRAYSIZE(Offsets); ++Axis)
+                        {
+                            if (!(Changed & (1u << Axis)))
+                                continue;
+                            CancelTargetAnimations(Ch, ResId, DCOMP_ANIM_PROP_OFFSET_X + Axis, DCOMP_ANIM_PROP_OFFSET_X + Axis);
+                            *Offsets[Axis] = BitsToFloat(Payload[Axis]);
+                        }
                     }
                 }
                 break;
@@ -680,22 +783,33 @@ void ApplyCommands(DCompChannel *Ch, const BYTE *Data, ULONG Bytes, ULONGLONG No
                     DCompResource *Res = FindResource(Ch, ResId);
                     if (Res != NULL)
                     {
-                        if (Payload[0] & (1u << 1))
-                            Res->InterpolationMode = Payload[1];
-                        if (Payload[0] & (1u << 3))
-                            Res->CompositeMode = Payload[5] == 5 ? 0 : Payload[5] / 2;
+                        Res->InterpolationMode = (Payload[0] & (1u << 1)) ? Payload[1] : kInherit;
+                        Res->BorderMode = (Payload[0] & (1u << 2)) ? Payload[2] : kInherit;
+                        Res->CompositeMode = (Payload[0] & (1u << 3)) && Payload[5] != 5 ? Payload[5] / 2 : kInherit;
                     }
                 }
                 break;
 
-            case DCompMilVisualOptions:
-                if (PayloadCount >= 1)
+            case DCompMilSetParameters:
+                if (PayloadCount >= 2)
                 {
                     DCompResource *Res = FindResource(Ch, ResId);
                     if (Res != NULL)
-                        Res->OpacityMode = (Payload[0] >> 8) & 0xFFu;
+                    {
+                        CancelTargetAnimations(Ch, ResId, DCOMP_ANIM_PROP_PARAMETER + Payload[0],
+                                               DCOMP_ANIM_PROP_PARAMETER + Payload[0] + PayloadCount - 2);
+                        SetParameters(Res, Payload[0], PayloadCount - 1, Payload + 1);
+                    }
                 }
                 break;
+
+            case DCompMilSetList:
+            {
+                DCompResource *Res = FindResource(Ch, ResId);
+                if (Res != NULL)
+                    SetList(Res, PayloadCount, Payload);
+                break;
+            }
 
             case DCompMilSetReference:
                 if (PayloadCount >= 2)
@@ -744,6 +858,7 @@ void ApplyCommands(DCompChannel *Ch, const BYTE *Data, ULONG Bytes, ULONGLONG No
                             case DCOMP_REF_VISUAL_CLIP: Res->ClipRef = Payload[1]; break;
                             case DCOMP_REF_VISUAL_TRANSFORM: Res->TransformRef = Payload[1]; break;
                             case DCOMP_REF_VISUAL_EFFECT: Res->EffectRef = Payload[1]; break;
+                            case DCOMP_REF_VISUAL_TRANSFORM_PARENT: Res->TransformParentRef = Payload[1]; break;
                             case DCOMP_REF_TARGET_ROOT: Res->TargetRootRef = Payload[1]; break;
                             case DCOMP_REF_EFFECT_TRANSFORM3D: Res->EffectTransform3DRef = Payload[1]; break;
                             default: break;
@@ -806,41 +921,6 @@ void ApplyCommands(DCompChannel *Ch, const BYTE *Data, ULONG Bytes, ULONGLONG No
                             Vals[k] = BitsToFloat(Payload[2 + k]);
                         switch (Prop)
                         {
-                            case DCOMP_FARR_CLIP_RECT:
-                                if (Count == 4)
-                                    memcpy(Res->ClipRect, Vals, 4 * sizeof(FLOAT));
-                                break;
-                            case DCOMP_FARR_CLIP_RADII:
-                                if (Count == 8)
-                                    memcpy(Res->ClipRadii, Vals, 8 * sizeof(FLOAT));
-                                break;
-                            case DCOMP_FARR_TRANSFORM_2D:
-                                if (Count == 6)
-                                {
-                                    Res->Tr2DKind = DCOMP_TR2D_KIND_NONE;
-                                    Res->TrGroupCount = 0;
-                                    memcpy(Res->Matrix, MatFrom2D(Vals).M, 16 * sizeof(FLOAT));
-                                }
-                                break;
-                            case DCOMP_FARR_TRANSFORM_2D_PARAMS:
-                                if (Count == 5)
-                                {
-                                    Res->Tr2DKind = (UINT)Vals[0];
-                                    memcpy(Res->Tr2DParams, &Vals[1], 4 * sizeof(FLOAT));
-                                    Res->TrGroupCount = 0;
-                                    RebuildTransform2D(Res);
-                                }
-                                break;
-                            case DCOMP_FARR_TRANSFORM_GROUP:
-                                Res->Tr2DKind = DCOMP_TR2D_KIND_NONE;
-                                Res->TrGroupCount = Count;
-                                for (UINT k = 0; k < Count; ++k)
-                                    Res->TrGroupMembers[k] = Payload[2 + k];
-                                break;
-                            case DCOMP_FARR_TRANSFORM_3D:
-                                if (Count == 16)
-                                    memcpy(Res->Matrix, Vals, 16 * sizeof(FLOAT));
-                                break;
                             case DCOMP_FARR_EFFECT_PARAMS:
                                 if (Count == 8)
                                 {
@@ -1015,40 +1095,17 @@ BOOL StepAnimations(ULONGLONG NowQpc)
                     if (Val > 1.0f) Val = 1.0f;
                     Target->Opacity = Val;
                     break;
-                case DCOMP_ANIM_PROP_CLIP_LEFT: Target->ClipRect[0] = Val; break;
-                case DCOMP_ANIM_PROP_CLIP_TOP: Target->ClipRect[1] = Val; break;
-                case DCOMP_ANIM_PROP_CLIP_RIGHT: Target->ClipRect[2] = Val; break;
-                case DCOMP_ANIM_PROP_CLIP_BOTTOM: Target->ClipRect[3] = Val; break;
                 case DCOMP_ANIM_PROP_EFFECT_OPACITY:
                     if (Val < 0.0f) Val = 0.0f;
                     if (Val > 1.0f) Val = 1.0f;
                     Target->EffectOpacity = Val;
                     break;
                 default:
-                    if (Anim->AnimTargetProp >= DCOMP_ANIM_PROP_CLIP_RADIUS_BASE &&
-                        Anim->AnimTargetProp < DCOMP_ANIM_PROP_CLIP_RADIUS_BASE + 8)
+                    if (Anim->AnimTargetProp >= DCOMP_ANIM_PROP_PARAMETER)
                     {
-                        Target->ClipRadii[Anim->AnimTargetProp - DCOMP_ANIM_PROP_CLIP_RADIUS_BASE] =
-                            Val > 0.0f ? Val : 0.0f;
-                    }
-                    else if (Anim->AnimTargetProp >= DCOMP_ANIM_PROP_MATRIX_BASE &&
-                             Anim->AnimTargetProp < DCOMP_ANIM_PROP_MATRIX_BASE + 16)
-                    {
-                        Target->Matrix[Anim->AnimTargetProp - DCOMP_ANIM_PROP_MATRIX_BASE] = Val;
-                    }
-                    else if (Anim->AnimTargetProp >= DCOMP_ANIM_PROP_TR2D_PARAM_BASE &&
-                             Anim->AnimTargetProp < DCOMP_ANIM_PROP_TR2D_PARAM_BASE + 4)
-                    {
-                        Target->Tr2DParams[Anim->AnimTargetProp - DCOMP_ANIM_PROP_TR2D_PARAM_BASE] = Val;
-                        RebuildTransform2D(Target);
-                    }
-                    else if (Anim->AnimTargetProp >= DCOMP_ANIM_PROP_MAT2D_BASE &&
-                             Anim->AnimTargetProp < DCOMP_ANIM_PROP_MAT2D_BASE + 6)
-                    {
-                        static const UINT kMat2DSlots[6] = {0, 1, 4, 5, 12, 13};
-                        Target->Tr2DKind = DCOMP_TR2D_KIND_NONE;
-                        Target->TrGroupCount = 0;
-                        Target->Matrix[kMat2DSlots[Anim->AnimTargetProp - DCOMP_ANIM_PROP_MAT2D_BASE]] = Val;
+                        UINT Bits;
+                        memcpy(&Bits, &Val, sizeof(Bits));
+                        SetParameters(Target, Anim->AnimTargetProp - DCOMP_ANIM_PROP_PARAMETER, 1, &Bits);
                     }
                     break;
             }
@@ -1066,18 +1123,15 @@ void BuildVisualClip(const DCompChannel *Ch, const DCompResource *Visual, DWM_VI
         if (ClipRes != NULL && ClipRes->Type == DCOMP_RESOURCE_RECTANGLE_CLIP)
         {
             OutClip->Enabled = TRUE;
-            OutClip->Left = ClipRes->ClipRect[0];
-            OutClip->Top = ClipRes->ClipRect[1];
-            OutClip->Right = ClipRes->ClipRect[2];
-            OutClip->Bottom = ClipRes->ClipRect[3];
-            OutClip->RadiiX[0] = ClipRes->ClipRadii[0];
-            OutClip->RadiiY[0] = ClipRes->ClipRadii[1];
-            OutClip->RadiiX[1] = ClipRes->ClipRadii[2];
-            OutClip->RadiiY[1] = ClipRes->ClipRadii[3];
-            OutClip->RadiiX[2] = ClipRes->ClipRadii[4];
-            OutClip->RadiiY[2] = ClipRes->ClipRadii[5];
-            OutClip->RadiiX[3] = ClipRes->ClipRadii[6];
-            OutClip->RadiiY[3] = ClipRes->ClipRadii[7];
+            OutClip->Left = Parameter(ClipRes, DCOMP_PARAM_CLIP_RECT);
+            OutClip->Top = Parameter(ClipRes, DCOMP_PARAM_CLIP_RECT + 1);
+            OutClip->Right = Parameter(ClipRes, DCOMP_PARAM_CLIP_RECT + 2);
+            OutClip->Bottom = Parameter(ClipRes, DCOMP_PARAM_CLIP_RECT + 3);
+            for (UINT Corner = 0; Corner < 4; ++Corner)
+            {
+                OutClip->RadiiX[Corner] = max(Parameter(ClipRes, DCOMP_PARAM_CLIP_RADII + 2 * Corner), 0.0f);
+                OutClip->RadiiY[Corner] = max(Parameter(ClipRes, DCOMP_PARAM_CLIP_RADII + 2 * Corner + 1), 0.0f);
+            }
             return;
         }
     }
@@ -1114,6 +1168,69 @@ BOOL IsShaderClipNeeded(const Matrix4x4 &World, const DWM_VISUAL_CLIP *Clip)
     return FALSE;
 }
 
+/* What a visual hands down to the visuals below it */
+struct VisualModes
+{
+    ULONG Opacity, Interpolation, Border, Composite, BackFace, Depth;
+};
+
+const VisualModes kDefaultModes =
+{
+    DCOMPOSITION_OPACITY_MODE_LAYER, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
+    DCOMPOSITION_COMPOSITE_MODE_SOURCE_OVER, DCOMPOSITION_BACKFACE_VISIBILITY_VISIBLE, DCOMPOSITION_DEPTH_MODE_TREE
+};
+
+/* A visual that is being walked and the visuals above it */
+struct VisualScope
+{
+    const VisualScope *Above;
+    const DCompResource *Visual;
+    Matrix4x4 World;
+    VisualModes Modes;
+    BOOL InDepth; /* the depth buffer orders the visuals here */
+};
+
+ULONG Resolve(ULONG Own, ULONG Inherited)
+{
+    return Own == kInherit ? Inherited : Own;
+}
+
+VisualModes ResolveModes(const DCompResource *Visual, const VisualModes &Inherited)
+{
+    VisualModes Modes;
+
+    Modes.Opacity = Resolve(ParameterValue(Visual, DCOMP_PARAM_VISUAL_OPACITY_MODE, kInherit), Inherited.Opacity);
+    Modes.BackFace = Resolve(ParameterValue(Visual, DCOMP_PARAM_VISUAL_BACK_FACE, kInherit), Inherited.BackFace);
+    Modes.Depth = Resolve(ParameterValue(Visual, DCOMP_PARAM_VISUAL_DEPTH_MODE, kInherit), Inherited.Depth);
+    Modes.Interpolation = Resolve(Visual->InterpolationMode, Inherited.Interpolation);
+    Modes.Border = Resolve(Visual->BorderMode, Inherited.Border);
+    Modes.Composite = Resolve(Visual->CompositeMode, Inherited.Composite);
+    return Modes;
+}
+
+/* A transform parent counts only when it is above the visual in the tree */
+const Matrix4x4 &TransformParentWorld(DCompChannel *Ch, const DCompResource *Visual, const VisualScope *Above,
+                                      const Matrix4x4 &ParentWorld)
+{
+    if (Visual->TransformParentRef != 0)
+    {
+        const DCompResource *Parent = FindResource(Ch, Visual->TransformParentRef);
+        for (const VisualScope *Scope = Above; Parent != NULL && Scope != NULL; Scope = Scope->Above)
+            if (Scope->Visual == Parent)
+                return Scope->World;
+    }
+    return ParentWorld;
+}
+
+const DCompResource *EffectTransform(DCompChannel *Ch, const DCompResource *Effect)
+{
+    if (Effect != NULL && Effect->Type == DCOMP_RESOURCE_EFFECT_GROUP)
+        Effect = FindResource(Ch, Effect->EffectTransform3DRef);
+    if (Effect == NULL || (Effect->Type != DCOMP_RESOURCE_TRANSFORM_3D && Effect->Type != DCOMP_RESOURCE_TRANSFORM_2D))
+        return NULL;
+    return Effect;
+}
+
 Matrix4x4 VisualToWorld(DCompChannel *Ch, const DCompResource *Visual, const DCompResource *Effect,
                         const Matrix4x4 &ParentWorld)
 {
@@ -1129,29 +1246,44 @@ Matrix4x4 VisualToWorld(DCompChannel *Ch, const DCompResource *Visual, const DCo
     {
         memcpy(LocalTransform.M, Visual->InlineTransform, sizeof(LocalTransform.M));
     }
-    if (Effect != NULL)
-    {
-        if (Effect->Type == DCOMP_RESOURCE_EFFECT_GROUP && Effect->EffectTransform3DRef != 0)
-        {
-            const DCompResource *Tr3 = FindResource(Ch, Effect->EffectTransform3DRef);
-            if (Tr3 != NULL && (Tr3->Type == DCOMP_RESOURCE_TRANSFORM_3D || Tr3->Type == DCOMP_RESOURCE_TRANSFORM_2D))
-                LocalTransform = MatMul(LocalTransform, EvaluateTransformMatrix(Ch, Tr3, 0));
-        }
-        else if (Effect->Type == DCOMP_RESOURCE_TRANSFORM_3D || Effect->Type == DCOMP_RESOURCE_TRANSFORM_2D)
-        {
-            LocalTransform = MatMul(LocalTransform, EvaluateTransformMatrix(Ch, Effect, 0));
-        }
-    }
+    if (EffectTransform(Ch, Effect) != NULL)
+        LocalTransform = MatMul(LocalTransform, EvaluateTransformMatrix(Ch, EffectTransform(Ch, Effect), 0));
     return MatMul(LocalTransform, OffsetMat);
 }
 
+/* The mirrored side is the one that the effect of the visual itself turns to the viewer */
+BOOL ShowsHiddenBack(DCompChannel *Ch, const DCompResource *Effect, const VisualModes &Modes)
+{
+    const DCompResource *Transform = EffectTransform(Ch, Effect);
+
+    if (Modes.BackFace != DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN || Transform == NULL)
+        return FALSE;
+    Matrix4x4 M = EvaluateTransformMatrix(Ch, Transform, 0);
+    return M.M[0] * M.M[5] - M.M[1] * M.M[4] < 0.0f;
+}
+
+ULONG DrawOptions(const VisualModes &Modes)
+{
+    ULONG Options = 0;
+
+    if (Modes.Interpolation == DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+        Options |= DWM_VISUAL_NEAREST;
+    if (Modes.Border == DCOMPOSITION_BORDER_MODE_SOFT)
+        Options |= DWM_VISUAL_SOFT_BORDER;
+    if (Modes.Composite == DCOMPOSITION_COMPOSITE_MODE_DESTINATION_INVERT)
+        Options |= DWM_VISUAL_BLEND_INVERT;
+    if (Modes.Composite == DCOMPOSITION_COMPOSITE_MODE_MIN_BLEND)
+        Options |= DWM_VISUAL_BLEND_MIN;
+    return Options;
+}
+
 BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
-                const Matrix4x4 &ParentWorld, const RECT &ParentScissor,
+                const VisualScope *Above, const RECT &ParentScissor,
                 const DWM_VISUAL_CLIP_STACK *ActiveClips,
                 FLOAT InheritedOpacity, ULONG Depth);
 
 BOOL RenderSharedTargets(ULONGLONG SharedToken,
-                         const Matrix4x4 &World, const RECT &Scissor,
+                         const VisualScope *Above, const RECT &Scissor,
                          const DWM_VISUAL_CLIP_STACK *Clips,
                          FLOAT Opacity, ULONG Depth)
 {
@@ -1166,15 +1298,645 @@ BOOL RenderSharedTargets(ULONGLONG SharedToken,
             {
                 continue;
             }
-            if (!RenderNode(Ch, FindResource(Ch, Target->TargetRootRef), World, Scissor, Clips, Opacity, Depth))
+            if (!RenderNode(Ch, FindResource(Ch, Target->TargetRootRef), Above, Scissor, Clips, Opacity, Depth))
                 return FALSE;
         }
     }
     return TRUE;
 }
 
+/* Draws the part of a tile that Area covers; the border of the content is that of the whole surface */
+BOOL DrawTilePart(const DCompSurfaceEntry *Tile, const RECT &Interior, const RECT &Whole, const RECT &Area,
+                  const Matrix4x4 &World, const DWM_VISUAL_CLIP_STACK *Clips, const RECT &Scissor, FLOAT Opacity,
+                  ULONG Options)
+{
+    DWM_VISUAL_PART Part = {};
+    RECT Place, Shown;
+
+    if (!IntersectRect(&Place, &Interior, &Area) || !IntersectRect(&Place, &Place, &Whole))
+        return TRUE;
+    Shown = TransformBounds(World, (FLOAT)Place.left, (FLOAT)Place.top, (FLOAT)Place.right, (FLOAT)Place.bottom);
+    InflateRect(&Shown, 1, 1);
+    if (!IntersectRect(&Shown, &Shown, &Scissor))
+        return TRUE;
+    Part.X = Place.left;
+    Part.Y = Place.top;
+    Part.Source = Place;
+    OffsetRect(&Part.Source, (LONG)DCOMP_VIRTUAL_BORDER - Interior.left, (LONG)DCOMP_VIRTUAL_BORDER - Interior.top);
+    if (Place.left == Whole.left)
+        Part.Edges |= DWM_VISUAL_EDGE_LEFT;
+    if (Place.top == Whole.top)
+        Part.Edges |= DWM_VISUAL_EDGE_TOP;
+    if (Place.right == Whole.right)
+        Part.Edges |= DWM_VISUAL_EDGE_RIGHT;
+    if (Place.bottom == Whole.bottom)
+        Part.Edges |= DWM_VISUAL_EDGE_BOTTOM;
+    return DwmD3dVisualDrawSurface(&Tile->Desc, &Part, World.M, Clips, &Scissor, Opacity,
+                                   (Tile->Desc.Flags & DWM_DCOMP_SURFACE_PREMULTIPLIED) != 0, Options);
+}
+
+BOOL DrawVirtualSurface(DCompChannel *Ch, const DCompResource *Surface, const Matrix4x4 &World,
+                        const DWM_VISUAL_CLIP_STACK *Clips, const RECT &Scissor, FLOAT Opacity, ULONG Options)
+{
+    const ULONG TileExtent = DCOMP_VIRTUAL_TILE + 2 * DCOMP_VIRTUAL_BORDER;
+    const UINT Drawn = min(ParameterValue(Surface, DCOMP_PARAM_VIRTUAL_DRAWN, 0), DCOMP_VIRTUAL_MAX_DRAWN);
+    const RECT Whole = {0, 0, (LONG)min(ParameterValue(Surface, DCOMP_PARAM_VIRTUAL_SIZE, 0), 1u << 24),
+                        (LONG)min(ParameterValue(Surface, DCOMP_PARAM_VIRTUAL_SIZE + 1, 0), 1u << 24)};
+    BOOL Ok = TRUE;
+
+    for (UINT Index = 0; Ok && Index < Surface->ListCount; ++Index)
+    {
+        const DCompSurfaceEntry *Tile = ShownSurface(FindResource(Ch, Surface->List[Index]));
+        const UINT Column = ParameterValue(Surface, DCOMP_PARAM_VIRTUAL_CELLS + 2 * Index, MAXUINT);
+        const UINT Row = ParameterValue(Surface, DCOMP_PARAM_VIRTUAL_CELLS + 2 * Index + 1, MAXUINT);
+        RECT Interior;
+
+        if (Tile == NULL || Tile->Desc.Width != TileExtent || Tile->Desc.Height != TileExtent ||
+            Column >= (1u << 24) / DCOMP_VIRTUAL_TILE || Row >= (1u << 24) / DCOMP_VIRTUAL_TILE)
+            continue;
+        SetRect(&Interior, Column * DCOMP_VIRTUAL_TILE, Row * DCOMP_VIRTUAL_TILE, (Column + 1) * DCOMP_VIRTUAL_TILE,
+                (Row + 1) * DCOMP_VIRTUAL_TILE);
+        if (Drawn == 0)
+        {
+            Ok = DrawTilePart(Tile, Interior, Whole, Whole, World, Clips, Scissor, Opacity, Options);
+            continue;
+        }
+        for (UINT Area = 0; Ok && Area < Drawn; ++Area)
+        {
+            const UINT First = DCOMP_PARAM_VIRTUAL_CELLS + 2 * Surface->ListCount + 4 * Area;
+            const RECT Part = {(LONG)ParameterValue(Surface, First, 0), (LONG)ParameterValue(Surface, First + 1, 0),
+                               (LONG)ParameterValue(Surface, First + 2, 0), (LONG)ParameterValue(Surface, First + 3, 0)};
+
+            Ok = DrawTilePart(Tile, Interior, Whole, Part, World, Clips, Scissor, Opacity, Options);
+        }
+    }
+    return Ok;
+}
+
+BOOL DrawContent(DCompChannel *Ch, const DCompResource *Content, const Matrix4x4 &World,
+                 const DWM_VISUAL_CLIP_STACK *Clips, const RECT &Scissor, FLOAT Opacity, ULONG Options)
+{
+    if (Content == NULL)
+        return TRUE;
+    if (Content->Type == DCOMP_RESOURCE_VIRTUAL_SURFACE)
+        return DrawVirtualSurface(Ch, Content, World, Clips, Scissor, Opacity, Options);
+    if (Content->Type == DCOMP_RESOURCE_SURFACE && (Content->SurfaceToken & DWM_THUMBNAIL_TOKEN))
+        return DwmD3dVisualDrawThumbnail((ULONG)Content->SurfaceToken, World.M, Clips, &Scissor, Opacity, Options);
+    const DCompSurfaceEntry *Shown = ShownSurface(Content);
+    if (Shown == NULL)
+        return TRUE;
+    return DwmD3dVisualDrawSurface(&Shown->Desc, NULL, World.M, Clips, &Scissor, Opacity,
+                                   (Shown->Desc.Flags & DWM_DCOMP_SURFACE_PREMULTIPLIED) != 0, Options);
+}
+
+/* Draws the content of a visual and the visuals below it */
+BOOL DrawInside(DCompChannel *Ch, const DCompResource *Visual, const VisualScope &Scope, BOOL Hidden, const RECT &Scissor,
+                const DWM_VISUAL_CLIP_STACK *Clips, FLOAT Opacity, ULONG Options, ULONG Depth)
+{
+    BOOL Drawn = TRUE;
+
+    if (Visual->ContentRef != 0 && !Hidden)
+        Drawn = DrawContent(Ch, FindResource(Ch, Visual->ContentRef), Scope.World, Clips, Scissor, Opacity, Options);
+    if (Drawn && Visual->SharedToken != 0)
+        Drawn = RenderSharedTargets(Visual->SharedToken, &Scope, Scissor, Clips, Opacity, Depth + 1);
+    for (ULONG i = 0; Drawn && i < Visual->ChildCount; ++i)
+        Drawn = RenderNode(Ch, FindResource(Ch, Visual->Children[i]), &Scope, Scissor, Clips, Opacity, Depth + 1);
+    return Drawn;
+}
+
+RECT ContentBounds(const DCompResource *Content, const Matrix4x4 &World)
+{
+    RECT None = {0, 0, 0, 0};
+    SIZE Size = {0, 0};
+
+    if (Content == NULL)
+        return None;
+    if (Content->Type == DCOMP_RESOURCE_VIRTUAL_SURFACE)
+    {
+        Size.cx = (LONG)min(ParameterValue(Content, DCOMP_PARAM_VIRTUAL_SIZE, 0), 1u << 24);
+        Size.cy = (LONG)min(ParameterValue(Content, DCOMP_PARAM_VIRTUAL_SIZE + 1, 0), 1u << 24);
+    }
+    else if (Content->Type == DCOMP_RESOURCE_SURFACE && (Content->SurfaceToken & DWM_THUMBNAIL_TOKEN))
+    {
+        if (!DwmD3dVisualThumbnailSize((ULONG)Content->SurfaceToken, &Size))
+            return None;
+    }
+    else if (const DCompSurfaceEntry *Shown = ShownSurface(Content))
+    {
+        Size.cx = Shown->Desc.Width;
+        Size.cy = Shown->Desc.Height;
+    }
+    if (Size.cx <= 0 || Size.cy <= 0)
+        return None;
+    return TransformBounds(World, 0.0f, 0.0f, (FLOAT)Size.cx, (FLOAT)Size.cy);
+}
+
+/* The evaluation of the effect of one visual */
+struct EffectRun
+{
+    DCompChannel *Channel;
+    Matrix4x4 World;
+    DWM_EFFECT_IMAGE Source;
+    RECT Region;  /* nothing outside it is needed */
+    BOOL Measure; /* only the rectangles count */
+    ULONG Options;
+    ULONG Depth;
+    ULONG Left;   /* how many more effects may run */
+    const DCompResource *Path[16];
+};
+
+struct EffectInput
+{
+    DWM_EFFECT_IMAGE Image;
+    BOOL Unset;
+};
+
+struct Matrix3x3
+{
+    FLOAT M[9];
+};
+
+BOOL RunEffect(EffectRun &Run, const DCompResource *Effect, DWM_EFFECT_IMAGE *Out);
+
+BOOL IsNumber(FLOAT Value)
+{
+    return Value > -1e30f && Value < 1e30f;
+}
+
+FLOAT FilterValue(const DCompResource *Effect, UINT Index)
+{
+    return Parameter(Effect, DCOMP_PARAM_FILTER_VALUES + Index);
+}
+
+UINT FilterNumber(const DCompResource *Effect, UINT Index)
+{
+    return ParameterValue(Effect, DCOMP_PARAM_FILTER_VALUES + Index, 0);
+}
+
+BOOL SamePicture(EffectRun &Run, const DWM_EFFECT_IMAGE *From, DWM_EFFECT_IMAGE *Out)
+{
+    if (!Run.Measure)
+        DwmEffectHold(From);
+    *Out = *From;
+    return TRUE;
+}
+
+BOOL SurfacePicture(EffectRun &Run, const DCompResource *Surface, DWM_EFFECT_IMAGE *Out)
+{
+    DWM_VISUAL_CLIP_STACK Clips = {};
+    RECT Rect = ContentBounds(Surface, Run.World);
+
+    if (!IntersectRect(&Rect, &Rect, &Run.Region))
+        return TRUE;
+    Out->Rect = Rect;
+    if (Run.Measure)
+        return TRUE;
+    if (!DwmD3dVisualBeginLayer(&Rect))
+        return FALSE;
+    BOOL Drawn = DrawContent(Run.Channel, Surface, Run.World, &Clips, Rect, 1.0f, Run.Options);
+    return DwmEffectTakeLayer(Out) && Drawn;
+}
+
+BOOL ReadInput(EffectRun &Run, const DCompResource *Effect, UINT Index, EffectInput *Out)
+{
+    Out->Image.Slot = -1;
+    SetRectEmpty(&Out->Image.Rect);
+    Out->Unset = Index != 0 && Index >= Effect->ListCount;
+    if (Out->Unset)
+        return TRUE;
+    if (Index >= Effect->ListCount || Effect->List[Index] == 0)
+        return SamePicture(Run, &Run.Source, &Out->Image);
+    const DCompResource *Input = FindResource(Run.Channel, Effect->List[Index]);
+    if (Input == NULL)
+        return TRUE;
+    if (Input->Type == DCOMP_RESOURCE_FILTER_EFFECT)
+        return RunEffect(Run, Input, &Out->Image);
+    return SurfacePicture(Run, Input, &Out->Image);
+}
+
+Matrix3x3 Multiply(const Matrix3x3 &A, const Matrix3x3 &B)
+{
+    Matrix3x3 R;
+
+    for (int Row = 0; Row < 3; ++Row)
+        for (int Column = 0; Column < 3; ++Column)
+            R.M[3 * Row + Column] = A.M[3 * Row] * B.M[Column] + A.M[3 * Row + 1] * B.M[3 + Column] +
+                                    A.M[3 * Row + 2] * B.M[6 + Column];
+    return R;
+}
+
+Matrix3x3 PlaneOf(const Matrix4x4 &World)
+{
+    Matrix3x3 R = {{World.M[0], World.M[1], World.M[3], World.M[4], World.M[5], World.M[7],
+                    World.M[12], World.M[13], World.M[15]}};
+    return R;
+}
+
+Matrix4x4 SpaceOf(const Matrix3x3 &Plane)
+{
+    Matrix4x4 R = MatIdentity();
+
+    R.M[0] = Plane.M[0]; R.M[1] = Plane.M[1]; R.M[3] = Plane.M[2];
+    R.M[4] = Plane.M[3]; R.M[5] = Plane.M[4]; R.M[7] = Plane.M[5];
+    R.M[12] = Plane.M[6]; R.M[13] = Plane.M[7]; R.M[15] = Plane.M[8];
+    return R;
+}
+
+BOOL Invert(const Matrix3x3 &Plane, Matrix3x3 *Out)
+{
+    FLOAT Inverse[16];
+
+    if (!MatInvertClipHomography(SpaceOf(Plane), Inverse))
+        return FALSE;
+    const Matrix3x3 R = {{Inverse[0], Inverse[1], Inverse[2], Inverse[4], Inverse[5], Inverse[6],
+                          Inverse[12], Inverse[13], Inverse[14]}};
+    *Out = R;
+    return TRUE;
+}
+
+BOOL RunAffine(EffectRun &Run, const DCompResource *Effect, const DWM_EFFECT_IMAGE *In, DWM_EFFECT_IMAGE *Out)
+{
+    Matrix3x3 World = PlaneOf(Run.World), Local = {}, FromWorld, Whole, Inverse;
+    RECT Rect;
+
+    for (UINT Row = 0; Row < 3; ++Row)
+        for (UINT Column = 0; Column < 2; ++Column)
+            Local.M[3 * Row + Column] = FilterValue(Effect, 2 * Row + Column);
+    Local.M[8] = 1.0f;
+    if (IsRectEmpty(&In->Rect) || !Invert(World, &FromWorld))
+        return TRUE;
+    Whole = Multiply(Multiply(FromWorld, Local), World);
+    if (!Invert(Whole, &Inverse))
+        return TRUE;
+    Rect = TransformBounds(SpaceOf(Whole), (FLOAT)In->Rect.left, (FLOAT)In->Rect.top, (FLOAT)In->Rect.right,
+                           (FLOAT)In->Rect.bottom);
+    if (!IntersectRect(&Rect, &Rect, &Run.Region))
+        return TRUE;
+    Out->Rect = Rect;
+    return Run.Measure || DwmEffectAffine(In, Inverse.M, FilterNumber(Effect, 6) == 0, FilterNumber(Effect, 7) == 1,
+                                          &Rect, Out);
+}
+
+BOOL RunNoise(EffectRun &Run, const DCompResource *Effect, DWM_EFFECT_IMAGE *Out)
+{
+    DWM_EFFECT_NOISE Noise;
+    FLOAT X, Y;
+    RECT Rect;
+
+    for (UINT Axis = 0; Axis < 2; ++Axis)
+    {
+        Noise.Offset[Axis] = FilterValue(Effect, Axis);
+        Noise.Frequency[Axis] = FilterValue(Effect, 2 + Axis);
+        Noise.Size[Axis] = FilterValue(Effect, 4 + Axis);
+        if (!IsNumber(Noise.Offset[Axis]) || !IsNumber(Noise.Frequency[Axis]) || !(Noise.Size[Axis] > 0.0f))
+            return TRUE;
+        Noise.Offset[Axis] = max(min(Noise.Offset[Axis], 65536.0f), -65536.0f);
+        Noise.Size[Axis] = min(Noise.Size[Axis], 65536.0f);
+    }
+    Noise.Octaves = FilterNumber(Effect, 6);
+    Noise.Seed = FilterNumber(Effect, 7);
+    Noise.FractalSum = FilterNumber(Effect, 8) == 0;
+    Noise.Stitchable = FilterNumber(Effect, 9) != 0;
+    if (!TransformPoint2D(Run.World, 0.0f, 0.0f, &X, &Y))
+        return TRUE;
+    Noise.OriginX = (LONG)floorf(X + 0.5f);
+    Noise.OriginY = (LONG)floorf(Y + 0.5f);
+    Rect.left = Noise.OriginX + (LONG)floorf(Noise.Offset[0]);
+    Rect.top = Noise.OriginY + (LONG)floorf(Noise.Offset[1]);
+    Rect.right = Noise.OriginX + (LONG)ceilf(Noise.Offset[0] + Noise.Size[0]);
+    Rect.bottom = Noise.OriginY + (LONG)ceilf(Noise.Offset[1] + Noise.Size[1]);
+    if (!IntersectRect(&Rect, &Rect, &Run.Source.Rect))
+        return TRUE;
+    Out->Rect = Rect;
+    return Run.Measure || DwmEffectNoise(&Noise, &Rect, Out);
+}
+
+BOOL RunTable(EffectRun &Run, const DCompResource *Effect, const DWM_EFFECT_IMAGE *In, DWM_EFFECT_IMAGE *Out)
+{
+    static const FLOAT Identity[2] = {0.0f, 1.0f};
+    const FLOAT *Tables[4];
+    ULONG Counts[4];
+    BOOL Disabled[4];
+
+    for (UINT Channel = 0; Channel < 4; ++Channel)
+    {
+        const UINT First = DCOMP_PARAM_FILTER_VALUES + DCOMP_FILTER_TABLE_VALUES + Channel * DCOMP_FILTER_MAX_TABLE;
+
+        Counts[Channel] = FilterNumber(Effect, DCOMP_FILTER_TABLE_COUNTS + Channel);
+        Disabled[Channel] = FilterNumber(Effect, Channel) != 0;
+        Tables[Channel] = Identity;
+        if (Counts[Channel] == 0)
+        {
+            Counts[Channel] = ARRAYSIZE(Identity);
+            continue;
+        }
+        if (Counts[Channel] == 1 || Counts[Channel] > DCOMP_FILTER_MAX_TABLE ||
+            First + Counts[Channel] > Effect->ParameterCount)
+            return TRUE;
+        Tables[Channel] = (const FLOAT *)&Effect->Parameters[First];
+    }
+    Out->Rect = In->Rect;
+    return Run.Measure || DwmEffectTable(In, Tables, Counts, Disabled, FilterNumber(Effect, 4) != 0, Out);
+}
+
+BOOL RunPair(EffectRun &Run, const DCompResource *Effect, UINT Kind, DWM_EFFECT_IMAGE *Out)
+{
+    static const FLOAT Black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const UINT Mode = Kind == DCOMP_FILTER_ARITHMETIC ? 0 : FilterNumber(Effect, 0);
+    const UINT Count = Kind == DCOMP_FILTER_COMPOSITE ? min(max(Effect->ListCount, 2u), DCOMP_FILTER_MAX_INPUTS) : 2;
+    EffectInput Under, Over;
+    BOOL Ok;
+
+    if (Kind == DCOMP_FILTER_COMPOSITE ? Mode > 12 : Kind == DCOMP_FILTER_BLEND && Mode > 25)
+        return TRUE;
+    if (!ReadInput(Run, Effect, 0, &Under))
+        return FALSE;
+    Ok = TRUE;
+    for (UINT Index = 1; Ok && Index < Count; ++Index)
+    {
+        DWM_EFFECT_IMAGE Result = {-1, {0, 0, 0, 0}};
+
+        Ok = ReadInput(Run, Effect, Index, &Over);
+        if (!Ok)
+            break;
+        if (Over.Unset)
+        {
+            Result.Rect = Run.Source.Rect;
+            Ok = Run.Measure || DwmEffectFill(&Run.Source.Rect, Black, &Result);
+        }
+        else if (Kind == DCOMP_FILTER_ARITHMETIC)
+        {
+            const FLOAT Factors[4] = {FilterValue(Effect, 0), FilterValue(Effect, 1), FilterValue(Effect, 2),
+                                      FilterValue(Effect, 3)};
+            IntersectRect(&Result.Rect, &Under.Image.Rect, &Over.Image.Rect);
+            if (Factors[1] != 0.0f)
+                UnionRect(&Result.Rect, &Result.Rect, &Under.Image.Rect);
+            if (Factors[2] != 0.0f)
+                UnionRect(&Result.Rect, &Result.Rect, &Over.Image.Rect);
+            const RECT Rect = Result.Rect;
+            Ok = Run.Measure || DwmEffectArithmetic(&Under.Image, &Over.Image, Factors, FilterNumber(Effect, 4) != 0,
+                                                    &Rect, &Result);
+        }
+        else
+        {
+            UnionRect(&Result.Rect, &Under.Image.Rect, &Over.Image.Rect);
+            const RECT Rect = Result.Rect;
+            Ok = Run.Measure || (Kind == DCOMP_FILTER_COMPOSITE ? DwmEffectComposite : DwmEffectBlend)
+                                    (&Under.Image, &Over.Image, Mode, &Rect, &Result);
+        }
+        if (!Run.Measure)
+        {
+            DwmEffectDrop(&Over.Image);
+            DwmEffectDrop(&Under.Image);
+        }
+        Under.Image = Result;
+    }
+    if (!Ok && !Run.Measure)
+        DwmEffectDrop(&Under.Image);
+    else
+        *Out = Under.Image;
+    return Ok;
+}
+
+/* The matrices of saturate and hueRotate in the filter effects of the W3C */
+void ColorRotation(FLOAT Cosine, FLOAT Sine, FLOAT Matrix[20])
+{
+    static const FLOAT Light[3] = {0.213f, 0.715f, 0.072f};
+    static const FLOAT Turn[3][3] = {{-0.213f, 0.143f, -0.787f}, {-0.715f, 0.140f, 0.715f}, {0.928f, -0.283f, 0.072f}};
+
+    ZeroMemory(Matrix, 20 * sizeof(FLOAT));
+    for (UINT In = 0; In < 3; ++In)
+        for (UINT To = 0; To < 3; ++To)
+            Matrix[4 * In + To] = Light[In] + Cosine * ((In == To ? 1.0f : 0.0f) - Light[In]) + Sine * Turn[In][To];
+    Matrix[15] = 1.0f;
+}
+
+BOOL RunSingle(EffectRun &Run, const DCompResource *Effect, UINT Kind, const DWM_EFFECT_IMAGE *In, DWM_EFFECT_IMAGE *Out)
+{
+    FLOAT Values[22];
+
+    for (UINT Index = 0; Index < ARRAYSIZE(Values); ++Index)
+        Values[Index] = FilterValue(Effect, Index);
+    switch (Kind)
+    {
+        case DCOMP_FILTER_BLUR:
+        case DCOMP_FILTER_SHADOW:
+        {
+            const BOOL Hard = Kind == DCOMP_FILTER_BLUR && FilterNumber(Effect, 1) == 1;
+            if (!(Values[0] >= 0.0f) || (Kind == DCOMP_FILTER_BLUR && FilterNumber(Effect, 1) > 1))
+                return TRUE;
+            Out->Rect = In->Rect;
+            if (Run.Measure && !Hard)
+                InflateRect(&Out->Rect, (LONG)ceilf(3.0f * min(Values[0], 250.0f)), (LONG)ceilf(3.0f * min(Values[0], 250.0f)));
+            return Run.Measure || DwmEffectBlur(In, Values[0], Hard, Kind == DCOMP_FILTER_SHADOW ? &Values[1] : NULL,
+                                                &Run.Region, Out);
+        }
+        case DCOMP_FILTER_BRIGHTNESS:
+            for (UINT Point = 0; Point < 4; Point += 2)
+                if (!(Values[Point] >= 0.0f && Values[Point] <= 1.0f && Values[Point + 1] >= 0.0f && Values[Point + 1] <= 1.0f))
+                    Values[Point] = Values[Point + 1] = Point == 0 ? 1.0f : 0.0f;
+            Out->Rect = In->Rect;
+            return Run.Measure || DwmEffectBrightness(In, &Values[0], &Values[2], Out);
+        case DCOMP_FILTER_COLOR_MATRIX:
+            Out->Rect = In->Rect;
+            return Run.Measure || DwmEffectMatrix(In, Values, FilterNumber(Effect, 20) != 2, FilterNumber(Effect, 21) != 0, Out);
+        case DCOMP_FILTER_HUE:
+        case DCOMP_FILTER_SATURATION:
+            if (Kind == DCOMP_FILTER_HUE)
+                ColorRotation(cosf(Values[0] * kPi / 180.0f), sinf(Values[0] * kPi / 180.0f), Values);
+            else
+                ColorRotation(Values[0], 0.0f, Values);
+            Out->Rect = In->Rect;
+            return Run.Measure || DwmEffectMatrix(In, Values, TRUE, FALSE, Out);
+        case DCOMP_FILTER_LINEAR:
+        {
+            FLOAT Matrix[20] = {};
+            for (UINT Channel = 0; Channel < 4; ++Channel)
+            {
+                const BOOL Disabled = FilterNumber(Effect, 3 * Channel + 2) != 0;
+                Matrix[5 * Channel] = Disabled ? 1.0f : Values[3 * Channel + 1];
+                Matrix[16 + Channel] = Disabled ? 0.0f : Values[3 * Channel];
+            }
+            Out->Rect = In->Rect;
+            return Run.Measure || DwmEffectMatrix(In, Matrix, TRUE, FilterNumber(Effect, 12) != 0, Out);
+        }
+        case DCOMP_FILTER_TABLE:
+            return RunTable(Run, Effect, In, Out);
+        case DCOMP_FILTER_AFFINE:
+            return RunAffine(Run, Effect, In, Out);
+    }
+    return TRUE;
+}
+
+/* An effect that is its own input, directly or through others, has nothing there */
+BOOL RunEffect(EffectRun &Run, const DCompResource *Effect, DWM_EFFECT_IMAGE *Out)
+{
+    const UINT Kind = ParameterValue(Effect, DCOMP_PARAM_FILTER_KIND, 0);
+    EffectInput Input;
+    BOOL Ok;
+
+    assert(Effect->Type == DCOMP_RESOURCE_FILTER_EFFECT);
+    Out->Slot = -1;
+    SetRectEmpty(&Out->Rect);
+    for (ULONG Index = 0; Index < Run.Depth; ++Index)
+        if (Run.Path[Index] == Effect)
+            return TRUE;
+    if (Run.Depth >= ARRAYSIZE(Run.Path) || Run.Left == 0)
+        return FALSE;
+    --Run.Left;
+    Run.Path[Run.Depth++] = Effect;
+    if (Kind == DCOMP_FILTER_TURBULENCE)
+    {
+        Ok = RunNoise(Run, Effect, Out);
+    }
+    else if (Kind == DCOMP_FILTER_COMPOSITE || Kind == DCOMP_FILTER_BLEND || Kind == DCOMP_FILTER_ARITHMETIC)
+    {
+        Ok = RunPair(Run, Effect, Kind, Out);
+    }
+    else
+    {
+        Ok = ReadInput(Run, Effect, 0, &Input);
+        if (Ok && !IsRectEmpty(&Input.Image.Rect))
+            Ok = RunSingle(Run, Effect, Kind, &Input.Image, Out);
+        if (!Run.Measure)
+            DwmEffectDrop(&Input.Image);
+    }
+    --Run.Depth;
+    return Ok;
+}
+
+/* How far outside the visible part the effects may read */
+LONG EffectReach(DCompChannel *Ch, const DCompResource *Effect, ULONG Depth)
+{
+    const LONG Most = 2048;
+    const UINT Kind = ParameterValue(Effect, DCOMP_PARAM_FILTER_KIND, 0);
+    LONG Reach = 0, Below = 0;
+
+    if (Kind == DCOMP_FILTER_AFFINE || Depth >= 16)
+        return Most;
+    if (Kind == DCOMP_FILTER_BLUR || Kind == DCOMP_FILTER_SHADOW)
+        Reach = (LONG)ceilf(3.0f * min(max(FilterValue(Effect, 0), 0.0f), 250.0f));
+    for (UINT Index = 0; Index < Effect->ListCount && Below < Most; ++Index)
+    {
+        const DCompResource *Input = FindResource(Ch, Effect->List[Index]);
+        if (Input != NULL && Input->Type == DCOMP_RESOURCE_FILTER_EFFECT)
+            Below = max(Below, EffectReach(Ch, Input, Depth + 1));
+    }
+    return min(Reach + Below, Most);
+}
+
+void MeasureNode(DCompChannel *Ch, const DCompResource *Visual, const VisualScope *Above, const RECT &Limit,
+                 ULONG Depth, RECT *Bounds);
+
+/* The rectangle of the content of a visual and the visuals below it, without the clip and the effect of the visual */
+RECT MeasureInside(DCompChannel *Ch, const DCompResource *Visual, const VisualScope &Scope, const RECT &Limit, ULONG Depth)
+{
+    RECT Bounds = {0, 0, 0, 0};
+
+    if (Visual->ContentRef != 0)
+        Bounds = ContentBounds(FindResource(Ch, Visual->ContentRef), Scope.World);
+    IntersectRect(&Bounds, &Bounds, &Limit);
+    for (ULONG c = 0; Visual->SharedToken != 0 && c < g_Tree.ChannelCount; ++c)
+    {
+        DCompChannel *Shared = &g_Tree.Channels[c];
+        for (ULONG r = 0; r < Shared->Count; ++r)
+            if (Shared->Resources[r].Type == DCOMP_RESOURCE_SHARED_TARGET &&
+                Shared->Resources[r].SharedToken == Visual->SharedToken)
+                MeasureNode(Shared, FindResource(Shared, Shared->Resources[r].TargetRootRef), &Scope, Limit, Depth + 1,
+                            &Bounds);
+    }
+    for (ULONG i = 0; i < Visual->ChildCount; ++i)
+        MeasureNode(Ch, FindResource(Ch, Visual->Children[i]), &Scope, Limit, Depth + 1, &Bounds);
+    return Bounds;
+}
+
+void MeasureNode(DCompChannel *Ch, const DCompResource *Visual, const VisualScope *Above, const RECT &Limit,
+                 ULONG Depth, RECT *Bounds)
+{
+    if (Visual == NULL || Visual->Type != DCOMP_RESOURCE_VISUAL || !Visual->Visible || Depth >= kMaxVisualDepth)
+        return;
+
+    const DCompResource *Effect = Visual->EffectRef ? FindResource(Ch, Visual->EffectRef) : NULL;
+    VisualScope Scope = {Above, Visual, {}, ResolveModes(Visual, Above->Modes), FALSE};
+    DWM_VISUAL_CLIP Clip;
+    RECT Rect;
+
+    Scope.World = VisualToWorld(Ch, Visual, Effect, TransformParentWorld(Ch, Visual, Above, Above->World));
+    Rect = MeasureInside(Ch, Visual, Scope, Limit, Depth);
+    if (Effect != NULL && Effect->Type == DCOMP_RESOURCE_FILTER_EFFECT && !IsRectEmpty(&Rect))
+    {
+        EffectRun Run = {Ch, Scope.World, {-1, Rect}, Limit, TRUE, 0, 0, 64, {}};
+        DWM_EFFECT_IMAGE Result;
+        if (RunEffect(Run, Effect, &Result))
+            Rect = Result.Rect;
+    }
+    BuildVisualClip(Ch, Visual, &Clip);
+    if (Clip.Enabled)
+    {
+        RECT ClipBounds = TransformBounds(Scope.World, Clip.Left, Clip.Top, Clip.Right, Clip.Bottom);
+        IntersectRect(&Rect, &Rect, &ClipBounds);
+    }
+    if (IntersectRect(&Rect, &Rect, &Limit))
+        UnionRect(Bounds, Bounds, &Rect);
+}
+
+/* Draws a visual through its filter effect. FALSE when that did not work and nothing was drawn. */
+BOOL RenderFiltered(DCompChannel *Ch, const DCompResource *Effect, const VisualScope &Scope, const RECT &Scissor,
+                    const DWM_VISUAL_CLIP_STACK &OuterClips, const DWM_VISUAL_CLIP_PLANE *LocalPlane, FLOAT Opacity,
+                    ULONG Depth, BOOL *Drawn)
+{
+    VisualScope Inner = Scope;
+    DWM_VISUAL_CLIP_STACK NoClips = {}, Clips = OuterClips;
+    EffectRun Run = {Ch, Scope.World, {-1, {0, 0, 0, 0}}, Scissor, FALSE, 0, 0, 64, {}};
+    DWM_EFFECT_IMAGE Result;
+    const LONG Reach = EffectReach(Ch, Effect, 0);
+    const ULONG Options = DrawOptions(Scope.Modes);
+    const FLOAT Z = Scope.World.M[14];
+    RECT Bounds;
+
+    *Drawn = TRUE;
+    InflateRect(&Run.Region, Reach, Reach);
+    Bounds = MeasureInside(Ch, Scope.Visual, Scope, Run.Region, Depth);
+    if (IsRectEmpty(&Bounds))
+        return TRUE;
+
+    Inner.Modes.Composite = DCOMPOSITION_COMPOSITE_MODE_SOURCE_OVER;
+    Inner.InDepth = FALSE;
+    Run.Options = DrawOptions(Inner.Modes);
+    if (!DwmD3dVisualBeginLayer(&Bounds))
+        return FALSE;
+    if (Inner.Modes.Depth == DCOMPOSITION_DEPTH_MODE_SPATIAL)
+        Inner.InDepth = DwmD3dVisualBeginDepth();
+    *Drawn = DrawInside(Ch, Scope.Visual, Inner, FALSE, Bounds, &NoClips, 1.0f, Run.Options, Depth);
+    if (Inner.InDepth)
+        DwmD3dVisualEndDepth();
+    if (!DwmEffectTakeLayer(&Run.Source))
+        return !*Drawn;
+
+    if (!RunEffect(Run, Effect, &Result))
+        SamePicture(Run, &Run.Source, &Result);
+    DwmEffectDrop(&Run.Source);
+    assert(Run.Depth == 0);
+
+    if (LocalPlane != NULL && Clips.Count >= DWM_VISUAL_MAX_SHADER_CLIPS && DwmD3dVisualBeginLayer(&Scissor))
+    {
+        NoClips.Count = 1;
+        NoClips.Planes[0] = *LocalPlane;
+        *Drawn = DwmEffectShow(&Result, &NoClips, &Scissor, 1.0f, 0.0f, 0) && *Drawn;
+        *Drawn = DwmD3dVisualEndLayer(&Scissor, &OuterClips, &Scissor, Opacity, 0.0f, Z, Options) && *Drawn;
+    }
+    else
+    {
+        if (LocalPlane != NULL)
+            Clips.Planes[Clips.Count < DWM_VISUAL_MAX_SHADER_CLIPS ? Clips.Count++ : Clips.Count - 1] = *LocalPlane;
+        *Drawn = DwmEffectShow(&Result, &Clips, &Scissor, Opacity, Z, Options) && *Drawn;
+    }
+    DwmEffectDrop(&Result);
+    return TRUE;
+}
+
 BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
-                const Matrix4x4 &ParentWorld, const RECT &ParentScissor,
+                const VisualScope *Above, const RECT &ParentScissor,
                 const DWM_VISUAL_CLIP_STACK *ActiveClips,
                 FLOAT InheritedOpacity, ULONG Depth)
 {
@@ -1190,7 +1952,14 @@ BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
     if (LocalOpacity > 1.0f)
         LocalOpacity = 1.0f;
 
-    Matrix4x4 World = VisualToWorld(Ch, Visual, Effect, ParentWorld);
+    VisualScope Scope = {Above, Visual, {}, ResolveModes(Visual, Above->Modes), Above->InDepth};
+    BOOL Spatial = Scope.Modes.Depth == DCOMPOSITION_DEPTH_MODE_SPATIAL;
+    /* Windows 11 leaves out a transform that is the whole effect where depth orders the visuals */
+    const DCompResource *PlaceEffect =
+        (Spatial && Effect != NULL && Effect->Type != DCOMP_RESOURCE_EFFECT_GROUP) ? NULL : Effect;
+    Scope.World = VisualToWorld(Ch, Visual, PlaceEffect, TransformParentWorld(Ch, Visual, Above, Above->World));
+    const Matrix4x4 &World = Scope.World;
+    BOOL Hidden = ShowsHiddenBack(Ch, Effect, Scope.Modes);
 
     DWM_VISUAL_CLIP LocalClip;
     BuildVisualClip(Ch, Visual, &LocalClip);
@@ -1200,7 +1969,7 @@ BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
     if (ActiveClips != NULL)
         OuterClips = *ActiveClips;
 
-    BOOL HasLocalPlane = FALSE;
+    BOOL HasLocalPlane = FALSE, Drawn = TRUE;
     DWM_VISUAL_CLIP_PLANE LocalPlane = {};
     if (LocalClip.Enabled)
     {
@@ -1223,11 +1992,16 @@ BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
         }
     }
 
+    if (Effect != NULL && Effect->Type == DCOMP_RESOURCE_FILTER_EFFECT &&
+        RenderFiltered(Ch, Effect, Scope, Scissor, OuterClips, HasLocalPlane ? &LocalPlane : NULL,
+                       InheritedOpacity * LocalOpacity, Depth, &Drawn))
+        return Drawn;
+
     BOOL WantsBlurEffect = Effect != NULL && Effect->Type == DCOMP_RESOURCE_EFFECT_GROUP &&
                            Effect->EffectMode == DCOMP_EFFECT_MODE_BLUR && Effect->EffectBlurRadius > 0.0f;
     BOOL ClipOverflow = HasLocalPlane && OuterClips.Count >= DWM_VISUAL_MAX_SHADER_CLIPS;
     BOOL WantsLayer = (WantsBlurEffect || ClipOverflow ||
-                       (LocalOpacity < 0.999f && Visual->OpacityMode == 0 &&
+                       (LocalOpacity < 0.999f && Scope.Modes.Opacity == DCOMPOSITION_OPACITY_MODE_LAYER &&
                         (Visual->ChildCount != 0 || Visual->SharedToken != 0)));
     FLOAT DrawOpacity = WantsLayer ? 1.0f : (InheritedOpacity * LocalOpacity);
     FLOAT LayerOpacity = InheritedOpacity * LocalOpacity;
@@ -1239,6 +2013,20 @@ BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
         if (!LayerOpened)
             DrawOpacity = LayerOpacity;
     }
+
+    ULONG LayerOptions = DrawOptions(Scope.Modes);
+    if (LayerOpened)
+    {
+        Scope.Modes.Composite = DCOMPOSITION_COMPOSITE_MODE_SOURCE_OVER;
+        Scope.InDepth = FALSE;
+    }
+    if (Spatial && !Scope.InDepth)
+        Scope.InDepth = DwmD3dVisualBeginDepth();
+    BOOL OwnsDepth = Scope.InDepth && (LayerOpened || !Above->InDepth);
+    /* A branch in tree order lies flat in the plane of its first visual */
+    if (Scope.InDepth && !Spatial)
+        Scope.World.M[2] = Scope.World.M[6] = Scope.World.M[10] = 0.0f;
+    ULONG Options = DrawOptions(Scope.Modes);
 
     DWM_VISUAL_CLIP_STACK InnerClips = {};
     if (LayerOpened)
@@ -1283,60 +2071,19 @@ BOOL RenderNode(DCompChannel *Ch, const DCompResource *Visual,
         }
     }
 
-    if (Visual->ContentRef != 0)
-    {
-        const DCompResource *SurfRes = FindResource(Ch, Visual->ContentRef);
-        if (SurfRes != NULL && SurfRes->Type == DCOMP_RESOURCE_SURFACE && SurfRes->SurfaceToken != 0)
-        {
-            const DCompSurfaceEntry *Surf = FindSurface(SurfRes->SurfaceToken);
-            if (Surf != NULL && (Surf->HasData || Surf->HasRetained) && !Surf->Destroyed)
-            {
-                BOOL Premul = (Surf->Desc.Flags & DWM_DCOMP_SURFACE_PREMULTIPLIED) != 0;
-                BOOL Nearest = Visual->InterpolationMode == 0;
-                if (!DwmD3dVisualDrawSurface(&Surf->Desc, World.M,
-                                             &InnerClips,
-                                             &Scissor, DrawOpacity, Nearest, Premul,
-                                             Visual->CompositeMode))
-                {
-                    if (LayerOpened)
-                        DwmD3dVisualEndLayer(&Scissor, &OuterClips,
-                                             &Scissor, LayerOpacity, WantsBlurEffect ? Effect->EffectBlurRadius : 0.0f);
-                    return FALSE;
-                }
-            }
-        }
-    }
+    Drawn = DrawInside(Ch, Visual, Scope, Hidden, Scissor, &InnerClips, DrawOpacity, Options, Depth);
 
-    if (Visual->SharedToken != 0 &&
-        !RenderSharedTargets(Visual->SharedToken, World, Scissor, &InnerClips, DrawOpacity, Depth + 1))
-    {
-        if (LayerOpened)
-            DwmD3dVisualEndLayer(&Scissor, &OuterClips,
-                                 &Scissor, LayerOpacity, WantsBlurEffect ? Effect->EffectBlurRadius : 0.0f);
+    if (OwnsDepth)
+        DwmD3dVisualEndDepth();
+    if (LayerOpened &&
+        !DwmD3dVisualEndLayer(&Scissor, &OuterClips, &Scissor, LayerOpacity,
+                              WantsBlurEffect ? Effect->EffectBlurRadius : 0.0f, World.M[14], LayerOptions))
         return FALSE;
-    }
-
-    for (ULONG i = 0; i < Visual->ChildCount; ++i)
-    {
-        const DCompResource *Child = FindResource(Ch, Visual->Children[i]);
-        if (!RenderNode(Ch, Child, World, Scissor, &InnerClips, DrawOpacity, Depth + 1))
-        {
-            if (LayerOpened)
-                DwmD3dVisualEndLayer(&Scissor, &OuterClips,
-                                     &Scissor, LayerOpacity, WantsBlurEffect ? Effect->EffectBlurRadius : 0.0f);
-            return FALSE;
-        }
-    }
-
-    if (LayerOpened)
-    {
-        if (!DwmD3dVisualEndLayer(&Scissor, &OuterClips,
-                                  &Scissor, LayerOpacity, WantsBlurEffect ? Effect->EffectBlurRadius : 0.0f))
-            return FALSE;
-    }
-
-    return TRUE;
+    return Drawn;
 }
+
+/* Keeps the edge of a corner with a radius of 100 pixels within a fifth of a pixel */
+const ULONG kInputArcSteps = 12;
 
 struct InputPolygon
 {
@@ -1353,33 +2100,45 @@ struct InputOwner
     Matrix4x4 World;
 };
 
-/* Makes a polygon that is clockwise on the screen from a rectangle. Returns FALSE if nothing of it can be seen. */
-BOOL PolygonFromRect(const Matrix4x4 &World, FLOAT Left, FLOAT Top, FLOAT Right, FLOAT Bottom, InputPolygon *Out)
+/* Puts a convex polygon on the screen, clockwise. Returns FALSE if nothing of it can be seen. */
+BOOL PlacePolygon(const Matrix4x4 &World, InputPolygon *Polygon)
 {
     FLOAT Area = 0.0f;
 
-    Out->Everywhere = FALSE;
-    Out->Count = 4;
-    if (!TransformPoint2D(World, Left, Top, &Out->X[0], &Out->Y[0]) ||
-        !TransformPoint2D(World, Right, Top, &Out->X[1], &Out->Y[1]) ||
-        !TransformPoint2D(World, Right, Bottom, &Out->X[2], &Out->Y[2]) ||
-        !TransformPoint2D(World, Left, Bottom, &Out->X[3], &Out->Y[3]))
+    assert(!Polygon->Everywhere && Polygon->Count >= 3 && Polygon->Count <= DWM_DCOMP_INPUT_MAX_POINTS);
+    for (ULONG i = 0; i < Polygon->Count; ++i)
     {
-        return FALSE;
+        FLOAT X = Polygon->X[i], Y = Polygon->Y[i];
+        if (!TransformPoint2D(World, X, Y, &Polygon->X[i], &Polygon->Y[i]))
+            return FALSE;
     }
-    for (ULONG i = 0; i < 4; ++i)
-        Area += Out->X[i] * Out->Y[(i + 1) % 4] - Out->X[(i + 1) % 4] * Out->Y[i];
+    for (ULONG i = 0; i < Polygon->Count; ++i)
+    {
+        ULONG n = (i + 1) % Polygon->Count;
+        Area += Polygon->X[i] * Polygon->Y[n] - Polygon->X[n] * Polygon->Y[i];
+    }
     if (fabsf(Area) < 1e-3f)
         return FALSE;
-    if (Area < 0.0f)
+    for (ULONG i = 1, n = Polygon->Count - 1; Area < 0.0f && i < n; ++i, --n)
     {
-        FLOAT X = Out->X[1], Y = Out->Y[1];
-        Out->X[1] = Out->X[3];
-        Out->Y[1] = Out->Y[3];
-        Out->X[3] = X;
-        Out->Y[3] = Y;
+        FLOAT X = Polygon->X[i], Y = Polygon->Y[i];
+        Polygon->X[i] = Polygon->X[n];
+        Polygon->Y[i] = Polygon->Y[n];
+        Polygon->X[n] = X;
+        Polygon->Y[n] = Y;
     }
     return TRUE;
+}
+
+BOOL PolygonFromRect(const Matrix4x4 &World, FLOAT Left, FLOAT Top, FLOAT Right, FLOAT Bottom, InputPolygon *Out)
+{
+    Out->Everywhere = FALSE;
+    Out->Count = 4;
+    Out->X[0] = Out->X[3] = Left;
+    Out->X[1] = Out->X[2] = Right;
+    Out->Y[0] = Out->Y[1] = Top;
+    Out->Y[2] = Out->Y[3] = Bottom;
+    return PlacePolygon(World, Out);
 }
 
 /* Cuts a convex polygon with another one. Returns FALSE if nothing is left. */
@@ -1419,6 +2178,39 @@ BOOL IntersectPolygon(InputPolygon *Polygon, const InputPolygon *Clip)
         *Polygon = Out;
     }
     return Polygon->Count >= 3;
+}
+
+/* Cuts the round corners of a clip off. Radii that do not fit keep their size, as they do on Windows 11. */
+BOOL CutRoundCorners(const Matrix4x4 &World, const DWM_VISUAL_CLIP &Clip, InputPolygon *Polygon)
+{
+    for (ULONG Corner = 0; Corner < 4; ++Corner)
+    {
+        const BOOL OnRight = Corner & 1, OnBottom = Corner >> 1;
+        const FLOAT Rx = Clip.RadiiX[Corner], Ry = Clip.RadiiY[Corner];
+        const FLOAT X = OnRight ? Clip.Right : Clip.Left, Y = OnBottom ? Clip.Bottom : Clip.Top;
+        const FLOAT Sx = OnRight ? -1.0f : 1.0f, Sy = OnBottom ? -1.0f : 1.0f;
+        const FLOAT FarX = X + Sx * max(Clip.Right - Clip.Left, Rx), FarY = Y + Sy * max(Clip.Bottom - Clip.Top, Ry);
+        InputPolygon Round = {};
+
+        if (Rx <= 0.0f || Ry <= 0.0f)
+            continue;
+        for (ULONG i = 0; i <= kInputArcSteps; ++i)
+        {
+            const FLOAT Angle = 1.57079633f * i / kInputArcSteps;
+            Round.X[i] = X + Sx * Rx * (1.0f - cosf(Angle));
+            Round.Y[i] = Y + Sy * Ry * (1.0f - sinf(Angle));
+        }
+        Round.Count = kInputArcSteps + 1;
+        Round.X[Round.Count] = FarX;
+        Round.Y[Round.Count++] = Y;
+        Round.X[Round.Count] = FarX;
+        Round.Y[Round.Count++] = FarY;
+        Round.X[Round.Count] = X;
+        Round.Y[Round.Count++] = FarY;
+        if (PlacePolygon(World, &Round) && !IntersectPolygon(Polygon, &Round))
+            return FALSE;
+    }
+    return TRUE;
 }
 
 LONG InputCoordinate(FLOAT Value)
@@ -1463,16 +2255,17 @@ void AddInputRegion(const DCompResource *Target, const InputOwner &Owner, const 
 }
 
 /* Lists the content below a visual, topmost first */
-/* TODO: the round corners of a clip */
 void CollectInput(const DCompResource *Target, DCompChannel *Ch, const DCompResource *Visual,
-                  const Matrix4x4 &ParentWorld, const InputPolygon &ParentClip, const InputOwner &ParentOwner,
+                  const VisualScope *Above, const InputPolygon &ParentClip, const InputOwner &ParentOwner,
                   ULONG Depth)
 {
     if (Visual == NULL || Visual->Type != DCOMP_RESOURCE_VISUAL || !Visual->Visible || Depth >= kMaxVisualDepth)
         return;
 
     const DCompResource *Effect = Visual->EffectRef ? FindResource(Ch, Visual->EffectRef) : NULL;
-    Matrix4x4 World = VisualToWorld(Ch, Visual, Effect, ParentWorld);
+    VisualScope Scope = {Above, Visual, {}, ResolveModes(Visual, Above->Modes), FALSE};
+    Scope.World = VisualToWorld(Ch, Visual, Effect, TransformParentWorld(Ch, Visual, Above, Above->World));
+    const Matrix4x4 &World = Scope.World;
     InputPolygon Clip = ParentClip;
     InputOwner Owner = ParentOwner;
     DWM_VISUAL_CLIP LocalClip;
@@ -1483,7 +2276,7 @@ void CollectInput(const DCompResource *Target, DCompChannel *Ch, const DCompReso
         InputPolygon Local;
         if (LocalClip.Right <= LocalClip.Left || LocalClip.Bottom <= LocalClip.Top ||
             !PolygonFromRect(World, LocalClip.Left, LocalClip.Top, LocalClip.Right, LocalClip.Bottom, &Local) ||
-            !IntersectPolygon(&Clip, &Local))
+            !CutRoundCorners(World, LocalClip, &Local) || !IntersectPolygon(&Clip, &Local))
         {
             return;
         }
@@ -1495,7 +2288,7 @@ void CollectInput(const DCompResource *Target, DCompChannel *Ch, const DCompReso
     }
 
     for (ULONG i = Visual->ChildCount; i-- > 0;)
-        CollectInput(Target, Ch, FindResource(Ch, Visual->Children[i]), World, Clip, Owner, Depth + 1);
+        CollectInput(Target, Ch, FindResource(Ch, Visual->Children[i]), &Scope, Clip, Owner, Depth + 1);
 
     if (Visual->SharedToken != 0)
     {
@@ -1508,20 +2301,21 @@ void CollectInput(const DCompResource *Target, DCompChannel *Ch, const DCompReso
                 if (Res->Type == DCOMP_RESOURCE_SHARED_TARGET && Res->SharedToken == Visual->SharedToken &&
                     Res->TargetRootRef != 0)
                 {
-                    CollectInput(Target, Shared, FindResource(Shared, Res->TargetRootRef), World, Clip, Owner, Depth + 1);
+                    CollectInput(Target, Shared, FindResource(Shared, Res->TargetRootRef), &Scope, Clip, Owner, Depth + 1);
                 }
             }
         }
     }
 
     const DCompResource *Content = Visual->ContentRef ? FindResource(Ch, Visual->ContentRef) : NULL;
-    const DCompSurfaceEntry *Surface =
-        (Content != NULL && Content->Type == DCOMP_RESOURCE_SURFACE && Content->SurfaceToken != 0)
-            ? FindSurface(Content->SurfaceToken) : NULL;
-    if (Surface != NULL && (Surface->HasData || Surface->HasRetained) && !Surface->Destroyed)
+    const DCompSurfaceEntry *Surface = ShownSurface(Content);
+    BOOL Virtual = Content != NULL && Content->Type == DCOMP_RESOURCE_VIRTUAL_SURFACE;
+    if (Surface != NULL || Virtual)
     {
         InputPolygon Polygon;
-        if (PolygonFromRect(World, 0.0f, 0.0f, (FLOAT)Surface->Desc.SourceWidth, (FLOAT)Surface->Desc.SourceHeight, &Polygon) &&
+        FLOAT Width = (FLOAT)(Virtual ? ParameterValue(Content, DCOMP_PARAM_VIRTUAL_SIZE, 0) : Surface->Desc.SourceWidth);
+        FLOAT Height = (FLOAT)(Virtual ? ParameterValue(Content, DCOMP_PARAM_VIRTUAL_SIZE + 1, 0) : Surface->Desc.SourceHeight);
+        if (PolygonFromRect(World, 0.0f, 0.0f, Width, Height, &Polygon) &&
             IntersectPolygon(&Polygon, &Clip))
         {
             AddInputRegion(Target, Owner, Polygon);
@@ -1553,8 +2347,9 @@ void PublishInputRegions()
 
             if (Target->Type != DCOMP_RESOURCE_HWND_TARGET || Target->TargetDetached || Target->TargetRootRef == 0)
                 continue;
+            VisualScope Outside = {NULL, NULL, MatIdentity(), kDefaultModes, FALSE};
             Clip.Everywhere = TRUE;
-            CollectInput(Target, Ch, FindResource(Ch, Target->TargetRootRef), MatIdentity(), Clip, Owner, 0);
+            CollectInput(Target, Ch, FindResource(Ch, Target->TargetRootRef), &Outside, Clip, Owner, 0);
         }
     }
 
@@ -1714,6 +2509,8 @@ DwmVisualTreeAcknowledge(ULONGLONG BatchSeq)
             NtUserCallOneParam((DWORD_PTR)&Req, DWM_ROUTINE_DCOMP);
             S->PendingReleaseUpdateId = 0;
         }
+        if (S->Orphaned && !IsBoundTokenShown(S->BoundToken))
+            S->Destroyed = TRUE;
         if (S->Destroyed)
         {
             DwmD3dVisualDropSurface(S->Desc.SurfaceToken);
@@ -1831,7 +2628,7 @@ DwmVisualTreeRenderWindow(ULONGLONG WindowHandle, BOOL Topmost,
                 LONG OriginY = ClientScreenY;
                 RECT EffectiveClip = *ClientScreenClip;
                 const DCompResource *Root;
-                Matrix4x4 RootWorld;
+                VisualScope Outside = {NULL, NULL, {}, kDefaultModes, FALSE};
 
                 if (Target->Type != DCOMP_RESOURCE_HWND_TARGET || Target->TargetDetached ||
                     Target->TargetTopmost != Want || Target->TargetRootRef == 0)
@@ -1864,8 +2661,8 @@ DwmVisualTreeRenderWindow(ULONGLONG WindowHandle, BOOL Topmost,
                 }
 
                 Root = FindResource(Ch, Target->TargetRootRef);
-                RootWorld = MatTranslate((FLOAT)OriginX, (FLOAT)OriginY, 0.0f);
-                if (!RenderNode(Ch, Root, RootWorld, EffectiveClip, NULL, WindowAlpha, 0))
+                Outside.World = MatTranslate((FLOAT)OriginX, (FLOAT)OriginY, 0.0f);
+                if (!RenderNode(Ch, Root, &Outside, EffectiveClip, NULL, WindowAlpha, 0))
                     return FALSE;
             }
         }

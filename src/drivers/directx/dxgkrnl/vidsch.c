@@ -1323,9 +1323,9 @@ VOID VidSchDispatchClaimedContextOrderPacket(_Inout_ PVIDSCH_DMA_PACKET Packet)
 }
 
 static BOOLEAN VidSchpSubmitVirtualPacket(_In_ PVIDSCH_ENGINE Engine, _Inout_ PVIDSCH_DMA_PACKET Packet);
+static VOID VidSchpReleaseNodePower(_Inout_ PVIDSCH_DMA_PACKET Packet);
 static VOID VidSchpReturnClaim(_In_ PVIDSCH_ENGINE Engine, _In_ PVIDSCH_DMA_PACKET Packet, _In_ ULONGLONG ClaimToken);
 static VOID VidSchpCloseClaim(_In_ PVIDSCH_ENGINE Engine, _In_ ULONGLONG ClaimToken, _In_ NTSTATUS Status);
-static BOOLEAN VidSchpAcquireKmdCallPastMonitorPower(_In_ PDXGKRNL_ADAPTER Adapter);
 static VOID NTAPI VidSchpDestroyPacketWorker(_In_ PVOID Parameter);
 static VOID NTAPI VidSchpPreemptWorker(_In_ PVOID Parameter);
 static VOID NTAPI VidSchpRenewWorker(_In_ PVOID Parameter);
@@ -1505,6 +1505,8 @@ VidSchpDestroyPacket(
     ASSERT(InterlockedCompareExchange(&Packet->ReferenceCount, 0, 0) == 0);
     ASSERT(!VidSchPolicyPacketCleanupMustDefer(KeGetCurrentIrql()));
 
+    /* Failed between getting the power and the dispatch */
+    VidSchpReleaseNodePower(Packet);
     if (Packet->FenceIdentityReserved && Packet->OwnerEngine != NULL)
         DxgkReleaseSubmittedFenceIdentity(Packet->OwnerEngine->Adapter, Packet->NodeOrdinal, Packet->SubmissionFenceId, Packet->FenceIdentityEpoch);
     if (Packet->TrackerReservation != NULL && !Packet->TrackerOwnsDmaBuffer)
@@ -1607,11 +1609,7 @@ VOID VidSchDereferenceContextOrderPacket(_Inout_ PVIDSCH_DMA_PACKET Packet)
         VidSchpDereferencePacket(Packet);
 }
 
-/*
- * Takes the packets that a preemption or a reset returned off the engine. Those
- * with a renewable fence lose it, so that later work can complete first, and
- * move to Preempted with a reference. Returns the last fence taken away.
- */
+/* Packets with a renewable fence lose it, so that later work can complete first. */
 static ULONG
 VidSchpWithdrawActivePacketsLocked(
     _Inout_ PVIDSCH_ENGINE Engine,
@@ -1803,6 +1801,14 @@ VidSchpAccountingTarget(
     return Adapter;
 }
 
+static VOID
+VidSchpReleaseNodePower(
+    _Inout_ PVIDSCH_DMA_PACKET Packet)
+{
+    if (InterlockedExchange(&Packet->NodePowerCounted, FALSE))
+        DxgkReleaseNodePower(Packet->OwnerEngine->Adapter, Packet->NodeOrdinal);
+}
+
 VOID
 VidSchAccountNodeDispatch(
     _Inout_ PVIDSCH_DMA_PACKET Packet)
@@ -1824,6 +1830,7 @@ VidSchAccountNodeDispatch(
                                      Now.QuadPart, 0) != 0)
     {
         KeReleaseSpinLock(&Adapter->NodeStatisticsLock[NodeOrdinal], OldIrql);
+        VidSchpReleaseNodePower(Packet);
         return;
     }
 
@@ -1851,6 +1858,7 @@ VidSchAccountNodeDispatch(
         DxgkNodeStatsCoreOpen(&Adapter->SystemNodeStatistics[NodeOrdinal], PacketType, Now.QuadPart);
     }
     KeReleaseSpinLock(&Adapter->NodeStatisticsLock[NodeOrdinal], OldIrql);
+    VidSchpReleaseNodePower(Packet);
 }
 
 VOID
@@ -2744,7 +2752,6 @@ Exit:
     }
 }
 
-/* Turns a fault of a hardware queue into one of the packet it names; 0 when that packet is not on the engine any more */
 static ULONGLONG
 VidSchpResolveHwQueueFault(
     _In_ PVIDSCH_ENGINE Engine,
@@ -3321,7 +3328,6 @@ VidSchpCancelPreemptionTimerLocked(
     Engine->PreemptTimerArmed = FALSE;
 }
 
-/* Starts the preemption delay when ready work waits behind lower priorities, and ends it when none does. */
 static VOID
 VidSchpUpdatePreemptionTimer(
     _In_ PVIDSCH_ENGINE Engine)
@@ -3417,7 +3423,7 @@ VidSchpSubmitVirtualPacket(
     KeReleaseSpinLock(&Engine->QueueLock, OldIrql);
 
     if (SubmissionOwned && (Queue != NULL || DXGK_CB_FULL(Adapter, DxgkDdiSubmitCommandVirtual) != NULL))
-        KmdCallAcquired = VidSchpAcquireKmdCallPastMonitorPower(Adapter);
+        KmdCallAcquired = VidSchAcquireKmdCallPastMonitorPower(Adapter);
 
     while (KmdCallAcquired &&
            !(Packet->SubmitFlags & VIDSCH_SUBMITFLAG_NULLRENDERING))
@@ -3435,7 +3441,7 @@ VidSchpSubmitVirtualPacket(
         DxgkReleaseKmdCall(Adapter);
         KmdCallAcquired = Status == STATUS_DELETE_PENDING &&
                           InterlockedCompareExchange(&Adapter->KmdMonitorPowerWindow, 0, 0) != 0 &&
-                          VidSchpAcquireKmdCallPastMonitorPower(Adapter);
+                          VidSchAcquireKmdCallPastMonitorPower(Adapter);
     }
 
     if (SubmissionOwned && !KmdCallAcquired && VidSchpKmdRefusalTransient(Adapter))
@@ -3618,6 +3624,7 @@ VidSchpReturnClaim(
     PDXGKRNL_CONTEXT Context = (PDXGKRNL_CONTEXT)Packet->Context;
     NTSTATUS CancelStatus;
 
+    VidSchpReleaseNodePower(Packet);
     if (Sched == NULL)
         return;
     VidSchpCloseClaim(Engine, ClaimToken, STATUS_SUCCESS);
@@ -3628,8 +3635,8 @@ VidSchpReturnClaim(
     (VOID)VidSchpDrainRetirements(Adapter);
 }
 
-static BOOLEAN
-VidSchpAcquireKmdCallPastMonitorPower(
+BOOLEAN
+VidSchAcquireKmdCallPastMonitorPower(
     _In_ PDXGKRNL_ADAPTER Adapter)
 {
     LARGE_INTEGER Delay;
@@ -3836,6 +3843,19 @@ VidSchpKickEngine(
             continue;
         }
 #endif
+        if (!Packet->NodePowerCounted)
+        {
+            BOOLEAN Counted;
+
+            if (!DxgkUseNodePower(Adapter, Packet->NodeOrdinal, &Counted))
+            {
+                VidSchpCloseClaim(Engine, ClaimToken, STATUS_SUCCESS);
+                DxgkQueueEngineKick(Adapter);
+                return DispatchedAny;
+            }
+            InterlockedExchange(&Packet->NodePowerCounted, Counted);
+        }
+
         if (Packet->VirtualAddressing)
         {
             /* Native dxgmms2 submits from its persistent scheduler worker.
@@ -3865,7 +3885,7 @@ VidSchpKickEngine(
         if (DXGK_CB_FULL(Adapter, DxgkDdiSubmitCommand) != NULL || PagingVirtual)
         {
             KmdCallAcquired = AuthorizedPacket != NULL ?
-                                  VidSchpAcquireKmdCallPastMonitorPower(Adapter) :
+                                  VidSchAcquireKmdCallPastMonitorPower(Adapter) :
                                   DxgkAcquireKmdCallForDispatch(Adapter);
             if (!KmdCallAcquired && InterlockedCompareExchange(&Adapter->KmdMonitorPowerWindow, 0, 0) != 0)
             {
@@ -4031,7 +4051,6 @@ VidSchpKickEngine(
          */
         if (Reservation != NULL)
             DxgkCommitTrackedDmaBuffer(Adapter, Reservation);
-        /* A preemption can return the packet as soon as the claim is closed. */
         if (KmdCallAcquired)
             InterlockedExchange(&Packet->ContextOrderResubmissionPending, 0);
         VidSchpCloseClaim(Engine, ClaimToken, KmdCallAcquired ? Status : STATUS_DELETE_PENDING);

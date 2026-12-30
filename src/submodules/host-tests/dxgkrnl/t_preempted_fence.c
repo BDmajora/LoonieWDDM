@@ -230,7 +230,6 @@ main(void)
 {
     ULONG Index;
 
-    /* Both buffers were interrupted, and later work completes before they run again */
     Setup(TRUE);
     CompletePreemption(0);
     HOST_CHECK_MSG(QueuedCount == 1 && RenewCount == 0, "%u work items, %u fences renewed in the DPC", QueuedCount, RenewCount);
@@ -258,7 +257,6 @@ main(void)
     DxgkRetireCompletedDmaBuffers(&Adapter);
     HOST_CHECK_MSG(Work(0) == DxgkTrackedWorkRetired && Work(1) == DxgkTrackedWorkCommitted, "the new fence retires states %d and %d", (int)Work(0), (int)Work(1));
 
-    /* The first buffer completed just before the preemption */
     Setup(TRUE);
     CompletePreemption(1);
     HOST_CHECK(Work(0) == DxgkTrackedWorkRetired);
@@ -280,13 +278,11 @@ main(void)
     HOST_CHECK_MSG(Work(1) == DxgkTrackedWorkCancelled, "dropped after the renewal: state %d", (int)Work(1));
     HOST_CHECK_MSG(Work(0) == DxgkTrackedWorkCommitted, "the other buffer is in state %d", (int)Work(0));
 
-    /* Work that kept its fence stays tracked until that fence ends */
     Setup(FALSE);
     CompletePreemption(0);
     Drop(0);
     HOST_CHECK_MSG(Work(0) == DxgkTrackedWorkCommitted, "work with a fence was released in state %d", (int)Work(0));
 
-    /* A fixed fence stays */
     Setup(FALSE);
     CompletePreemption(0);
     RunWork();
@@ -321,7 +317,6 @@ main(void)
         }
     }
 
-    /* The delay before a preemption starts once and ends when nothing waits any more */
     Setup(TRUE);
     State = VidSchEngineRunning;
     Wants = TRUE;

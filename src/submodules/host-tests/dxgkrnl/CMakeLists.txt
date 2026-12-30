@@ -45,6 +45,8 @@ host_c_test(NAME dxgkrnl.fence_watermark SOURCE t_fence_watermark.c COMPONENT dx
 host_c_test(NAME dxgkrnl.hardware_queues SOURCE t_hardware_queues.c COMPONENT dxgmms2)
 host_c_test(NAME dxgkrnl.hwqueue_rules SOURCE t_hwqueue_rules.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.flip_queue_rules SOURCE t_flip_queue_rules.c COMPONENT dxgkrnl)
+host_c_test(NAME dxgkrnl.node_power SOURCE t_node_power.c COMPONENT dxgkrnl)
+host_c_test(NAME dxgkrnl.remap SOURCE t_remap.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.segment_space SOURCE t_segment_space.c COMPONENT dxgmms2
             INCLUDES ${REACTOS_HOST_SOURCE_ROOT}/sdk/lib/rtl
             SOURCES rtl_tree.c)
@@ -92,6 +94,16 @@ host_c_test(NAME dxgkrnl.memory_swap SOURCE t_memory_swap.c COMPONENT dxgkrnl
                     ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/residency_core.c
                     ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/memory_gate_core.c)
 host_c_test(NAME dxgkrnl.forced_batch_drain SOURCE t_forced_batch_drain.c COMPONENT dxgkrnl)
+host_c_test(NAME dxgkrnl.stop_evicts_destroyed SOURCE t_stop_evicts_destroyed.c COMPONENT dxgkrnl
+            INCLUDES ${REACTOS_HOST_SOURCE_ROOT}/sdk/lib/rtl
+            SOURCES rtl_tree.c
+                    ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/object_core.c
+                    ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/submit_reservation_core.c
+                    ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/residency_core.c)
+host_c_test(NAME dxgkrnl.destroy_during_monitor_power SOURCE t_destroy_during_monitor_power.c COMPONENT dxgkrnl
+            SOURCES ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/object_core.c
+                    ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/submit_reservation_core.c
+                    ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/residency_core.c)
 host_c_test(NAME dxgkrnl.stop_shared_handles SOURCE t_stop_shared_handles.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.render_partner SOURCE t_render_partner.c COMPONENT dxgkrnl
             SOURCES ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/memory_gate_core.c

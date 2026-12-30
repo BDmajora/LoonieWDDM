@@ -85,6 +85,7 @@ static LONG InterlockedExchange(volatile LONG *Target, LONG Value) { LONG Old = 
 static void InsertTailList(PLIST_ENTRY H, PLIST_ENTRY E) { E->Flink = H; E->Blink = H->Blink; H->Blink->Flink = E; H->Blink = E; }
 static void RemoveEntryList(PLIST_ENTRY E) { E->Blink->Flink = E->Flink; E->Flink->Blink = E->Blink; }
 static void IntCompositionMarkDamage(BOOLEAN Full) { (void)Full; }
+static void IntFrameClockPresented(void) { }
 '''
 screencopy = (pathlib.Path(args.root) / 'subsystems/win/win32k/user/ntuser/screencopy.h').read_text()
 fixture += re.sub(r'(?m)^#.*$', '', screencopy) + 'static DWM_SCREEN_COPY g_ScreenCopy, g_ChromeCopy;\n' + \

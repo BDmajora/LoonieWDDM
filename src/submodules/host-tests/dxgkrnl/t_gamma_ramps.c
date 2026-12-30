@@ -15,7 +15,9 @@ static DXGKRNL_MINIPORT_CONTEXT Miniport;
 static DXGKRNL_DEVICE Devices[2];
 static PDXGKRNL_DEVICE Owner;
 static BOOLEAN OwnerExclusive;
+static PDXGKRNL_DEVICE Composed;
 static ULONG Updates;
+static ULONG TargetUpdates[2];
 static LONG Blocks, References;
 static D3DDDI_GAMMARAMP_TYPE ShownType;
 static USHORT ShownTable[768];
@@ -36,6 +38,22 @@ DriverUpdatePath(IN_CONST_HANDLE Context, IN_CONST_PDXGKARG_UPDATEACTIVEVIDPNPRE
     ShownType = Args->VidPnPresentPathInfo.GammaRamp.Type;
     memcpy(ShownTable, Args->VidPnPresentPathInfo.GammaRamp.Data.pRaw, sizeof(ShownTable));
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY
+DriverSetTargetGamma(IN_CONST_HANDLE Context, IN_CONST_PDXGKARG_SETTARGETGAMMA Args)
+{
+    HOST_CHECK(Args->TargetId == 5 || Args->TargetId == 6);
+    TargetUpdates[Args->TargetId - 5]++;
+    ShownType = Args->GammaRamp.Type;
+    memcpy(ShownTable, Args->GammaRamp.Data.pRaw, sizeof(ShownTable));
+    return STATUS_SUCCESS;
+}
+
+PDXGKRNL_DEVICE
+DxgkVidPnQueryGammaDevice(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source)
+{
+    return Source == 0 ? Composed : NULL;
 }
 
 PDXGKRNL_DEVICE
@@ -242,6 +260,30 @@ int main(void)
     HOST_CHECK_MSG(ShownTable[384] == 0x4C7F, "a device that shares the source shows its adjusted table");
     HOST_CHECK_MSG(Adjust(1, 0) == STATUS_INVALID_PARAMETER, "a shared source can't be adjusted");
     HOST_CHECK(VidPn->Paths[0].GammaRamp.Data.pRaw == Adapter.SourceGammaBuffer[0]);
+
+    Composed = &Devices[1];
+    DxgkGammaOwnersChanged(&Adapter, 1);
+    HOST_CHECK_MSG(ShownTable[384] == 0x4C7F, "the owner's table comes before that of a composed game");
+    Owner = NULL;
+    DxgkGammaOwnersChanged(&Adapter, 1);
+    HOST_CHECK_MSG(ShownTable[384] == 7680, "a composed game's table is shown, not %x", ShownTable[384]);
+
+    Miniport.InitData.s.DxgkDdiSetTargetGamma = DriverSetTargetGamma;
+    VidPn->NumPaths = 2;
+    VidPn->Paths[1].VidPnSourceId = 0;
+    VidPn->Paths[0].VidPnTargetId = 5;
+    VidPn->Paths[1].VidPnTargetId = 6;
+    Before = Updates;
+    HOST_CHECK(SetTable(1, 70) == STATUS_SUCCESS);
+    HOST_CHECK_MSG(Updates == Before, "a driver with DxgkDdiSetTargetGamma gets no path update");
+    HOST_CHECK_MSG(TargetUpdates[0] == 1 && TargetUpdates[1] == 1, "%u and %u updates for two monitors of a source", TargetUpdates[0], TargetUpdates[1]);
+    HOST_CHECK_MSG(ShownTable[384] == 8960, "the target gets the table, not %x", ShownTable[384]);
+    ShownTable[384] = 0;
+    DxgkGammaTimingsSet(&Adapter, VidPn);
+    HOST_CHECK_MSG(TargetUpdates[0] == 2 && TargetUpdates[1] == 2 && ShownTable[384] == 8960, "new timings are followed by the ramp");
+    Composed = NULL;
+    DxgkGammaOwnersChanged(&Adapter, 1);
+    HOST_CHECK_MSG(ShownType == D3DDDI_GAMMARAMP_RGB256x3x16 && ShownTable[384] == NORMAL, "the desktop has the normal ramp again");
 
     Devices[1].Destroying = 1;
     HOST_CHECK_MSG(SetTable(1, 1) == STATUS_DEVICE_REMOVED, "a device that is going away keeps no table");

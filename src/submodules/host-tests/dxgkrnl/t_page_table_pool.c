@@ -7,6 +7,7 @@
 
 #include "drivers/directx/dxgkrnl/gpuva.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 #define TABLE_BYTES   0x10000
 #define LEAF_BITS     9

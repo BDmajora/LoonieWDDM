@@ -33,10 +33,11 @@ BOOLEAN DxgkAcquireKmdCall(PDXGKRNL_ADAPTER a) { return TRUE; }
 VOID DxgkReleaseKmdCall(PDXGKRNL_ADAPTER a) { }
 BOOLEAN DxgkCapsCoreInterfaceVersionAtLeast(ULONG Version, ULONG Level) { return FALSE; }
 VOID DxgkpLoadSourceGamma(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source, D3DKMDT_GAMMA_RAMP *Ramp) { }
+VOID DxgkGammaTimingsSet(PDXGKRNL_ADAPTER a, PDXGKP_VIDPN VidPn) { }
 BOOLEAN DxgkPresentDeferVisibility(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source) { Pending |= SHOWN(Source); return TRUE; }
 BOOLEAN DxgkpHasPrimaryScanout(PDXGKRNL_ADAPTER a) { return FALSE; }
 VOID DxgkPresentModeCommitted(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source) { Committed |= SHOWN(Source); }
-NTSTATUS DxgkPresentApplyPendingModeChange(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source) 
+NTSTATUS DxgkPresentApplyPendingModeChange(PDXGKRNL_ADAPTER a, D3DDDI_VIDEO_PRESENT_SOURCE_ID Source)
 {
     if (Source != 0)
         return STATUS_INVALID_DEVICE_STATE;
@@ -183,7 +184,6 @@ static NTSTATUS APIENTRY DriverVisibility(IN_CONST_HANDLE Context, IN_CONST_PDXG
     return STATUS_SUCCESS;
 }
 
-/* A path from source i to target i for each width that is not 0 */
 static PDXGKP_VIDPN NewVidPn(const ULONG Widths[SOURCES])
 {
     PDXGKP_VIDPN v = DxgkpAllocateVidPn(&Adapter, SOURCES);
@@ -275,7 +275,6 @@ Power(PCSTR Name, BOOLEAN On, ULONG Sources, ULONG Expected)
     HOST_CHECK((Adapter.MonitorsOff == 0) == (On != FALSE));
 }
 
-/* What a mode set does after its commit */
 static VOID
 Publish(ULONG First, ULONG Second)
 {
@@ -289,7 +288,6 @@ Publish(ULONG First, ULONG Second)
     DxgkpEndSharedSurfaceMutationLocked(&Adapter);
 }
 
-/* A rebuild for the monitors that are connected; Late reports come in while the driver sets the modes */
 static VOID
 Rebuild(PCSTR Name, ULONG Late, ULONG Sources)
 {
@@ -309,7 +307,6 @@ Rebuild(PCSTR Name, ULONG Late, ULONG Sources)
     Reports = 0;
 }
 
-/* The report of a second monitor comes in while the modes of both are set */
 static VOID
 Arrivals(VOID)
 {

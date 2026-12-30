@@ -24,7 +24,6 @@ DPT_BANK g_DxgPresentTrace;
 
 VOID DxgkVsyncPowerDemand(PDXGKRNL_ADAPTER a) { }
 
-/* Whoever waits for the vertical blank gets the next one */
 NTSTATUS NTAPI
 KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
 {
@@ -116,7 +115,6 @@ static VOID FlipScanout3(BOOLEAN Immediate)
     HOST_CHECK(Call.Status == DriverStatus);
 }
 
-/* Blanks waited for by Frames flips and the room for one more */
 static ULONG Waited(VOID (*Flip)(BOOLEAN), const BOOLEAN *Immediate, ULONG Frames)
 {
     ULONG Frame;

@@ -59,7 +59,6 @@ DxgkpGammaToFixed(
     return (Bits >> 31) != 0 ? -Value : Value;
 }
 
-/* Bits of the float nearest to a fixed point value from 0 to 1 with 56 fraction bits */
 static ULONG
 DxgkpGammaFromFixed(
     _In_ LONG64 Value)
@@ -190,18 +189,14 @@ DxgkpLoadSourceGamma(
     GammaRamp->Data.pRaw = Adapter->SourceGammaBuffer[SourceId];
 }
 
-/* Works out the ramp a source shows, its owner's or none, and hands it to the driver */
 static NTSTATUS
-DxgkpRefreshSourceGammaLocked(
+DxgkpWorkOutSourceGammaLocked(
     _In_ PDXGKRNL_ADAPTER Adapter,
     _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
 {
-    PDXGKDDI_UPDATE_ACTIVE_VIDPN_PRESENT_PATH UpdatePath;
-    DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH UpdateArgs;
-    PDXGKP_VIDPN VidPn = (PDXGKP_VIDPN)Adapter->VidPn;
     D3DDDI_GAMMARAMP_TYPE Type = D3DDDI_GAMMARAMP_RGB256x3x16;
     PDXGKP_DEVICE_GAMMA Gamma;
-    NTSTATUS Status = STATUS_SUCCESS;
+    PDXGKRNL_DEVICE Device;
     PUSHORT Table;
     SIZE_T Index;
 
@@ -214,7 +209,10 @@ DxgkpRefreshSourceGammaLocked(
             return STATUS_INSUFFICIENT_RESOURCES;
     }
     Table = Adapter->SourceGammaBuffer[SourceId];
-    Gamma = DxgkpFindDeviceGammaLocked(Adapter, DxgkVidPnQuerySourceOwner(Adapter, SourceId, NULL), SourceId);
+    Device = DxgkVidPnQuerySourceOwner(Adapter, SourceId, NULL);
+    if (Device == NULL)
+        Device = DxgkVidPnQueryGammaDevice(Adapter, SourceId);
+    Gamma = DxgkpFindDeviceGammaLocked(Adapter, Device, SourceId);
     if (Gamma != NULL && Gamma->Ramp != NULL)
     {
         Type = Gamma->Type;
@@ -228,22 +226,42 @@ DxgkpRefreshSourceGammaLocked(
     if (Gamma != NULL)
         DxgkpGammaAdjustRamp(Type, Table, Gamma->Scale, Gamma->Offset);
     Adapter->SourceGammaType[SourceId] = Type;
+    return STATUS_SUCCESS;
+}
 
-    if (VidPn == NULL || !Adapter->VidPnCommitted || Adapter->MiniportContext == NULL)
+static NTSTATUS
+DxgkpHandGammaToDriver(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKP_VIDPN VidPn,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
+{
+    PDXGKDDI_UPDATE_ACTIVE_VIDPN_PRESENT_PATH UpdatePath = DXGK_CB_FULL(Adapter, DxgkDdiUpdateActiveVidPnPresentPath);
+    PDXGKDDI_SETTARGETGAMMA SetTargetGamma = DXGK_CB_FULL(Adapter, DxgkDdiSetTargetGamma);
+    DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH UpdateArgs;
+    DXGKARG_SETTARGETGAMMA TargetArgs;
+    NTSTATUS Status = STATUS_SUCCESS;
+    SIZE_T Index;
+
+    PAGED_CODE();
+    ASSERT(VidPn != NULL);
+    if (UpdatePath == NULL && SetTargetGamma == NULL)
         return STATUS_SUCCESS;
-    UpdatePath = DXGK_CB_FULL(Adapter, DxgkDdiUpdateActiveVidPnPresentPath);
-    for (Index = 0; UpdatePath != NULL && Index < VidPn->NumPaths; Index++)
+    for (Index = 0; NT_SUCCESS(Status) && Index < VidPn->NumPaths; Index++)
     {
         if (VidPn->Paths[Index].VidPnSourceId != SourceId)
             continue;
         DxgkpLoadSourceGamma(Adapter, SourceId, &VidPn->Paths[Index].GammaRamp);
         RtlZeroMemory(&UpdateArgs, sizeof(UpdateArgs));
         UpdateArgs.VidPnPresentPathInfo = VidPn->Paths[Index];
+        RtlZeroMemory(&TargetArgs, sizeof(TargetArgs));
+        TargetArgs.TargetId = VidPn->Paths[Index].VidPnTargetId;
+        TargetArgs.GammaRamp = VidPn->Paths[Index].GammaRamp;
         if (!DxgkAcquireKmdCall(Adapter))
             return STATUS_DELETE_PENDING;
         _SEH2_TRY
         {
-            Status = UpdatePath(Adapter->MiniportDeviceContext, &UpdateArgs);
+            Status = SetTargetGamma != NULL ? SetTargetGamma(Adapter->MiniportDeviceContext, &TargetArgs) :
+                                              UpdatePath(Adapter->MiniportDeviceContext, &UpdateArgs);
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -251,9 +269,57 @@ DxgkpRefreshSourceGammaLocked(
         }
         _SEH2_END;
         DxgkReleaseKmdCall(Adapter);
-        break;
+        if (SetTargetGamma == NULL)
+            break;
     }
     return Status;
+}
+
+static NTSTATUS
+DxgkpRefreshSourceGammaLocked(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
+{
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    Status = DxgkpWorkOutSourceGammaLocked(Adapter, SourceId);
+    if (!NT_SUCCESS(Status) || Adapter->VidPn == NULL || !Adapter->VidPnCommitted || Adapter->MiniportContext == NULL)
+        return Status;
+    return DxgkpHandGammaToDriver(Adapter, (PDXGKP_VIDPN)Adapter->VidPn, SourceId);
+}
+
+VOID
+DxgkGammaTimingsSet(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKP_VIDPN VidPn)
+{
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId;
+    ULONG Sources = 0;
+    NTSTATUS Status;
+    SIZE_T Index;
+
+    PAGED_CODE();
+    ASSERT(VidPn != NULL);
+    for (Index = 0; Index < VidPn->NumPaths; Index++)
+    {
+        if (VidPn->Paths[Index].VidPnSourceId < DXGKP_GAMMA_SOURCES)
+            Sources |= 1UL << VidPn->Paths[Index].VidPnSourceId;
+    }
+    if (Sources == 0 || DXGK_CB_FULL(Adapter, DxgkDdiSetTargetGamma) == NULL || !DxgkpGammaSupported(Adapter))
+        return;
+    (VOID)KeWaitForSingleObject(&Adapter->VidPnMutex, Executive, KernelMode, FALSE, NULL);
+    for (SourceId = 0; SourceId < DXGKP_GAMMA_SOURCES; SourceId++)
+    {
+        if ((Sources & (1UL << SourceId)) == 0)
+            continue;
+        Status = DxgkpWorkOutSourceGammaLocked(Adapter, SourceId);
+        if (NT_SUCCESS(Status))
+            Status = DxgkpHandGammaToDriver(Adapter, VidPn, SourceId);
+        if (!NT_SUCCESS(Status))
+            DXGKRNL_WARN("DxgkGammaTimingsSet: source %lu 0x%08lX\n", SourceId, Status);
+    }
+    KeReleaseMutex(&Adapter->VidPnMutex, FALSE);
 }
 
 /* The caller changed the owners of Sources and holds no lock */

@@ -57,6 +57,8 @@ DwmGpuCacheBlurOwner(const DWM_WIN *Window)
     Key.DxGeneration = 0;
     Key.DxUpdateId = 0;
     Key.BlurRectBase = 0;
+    Key.ThumbnailStamp = 0;
+    Key.PreviewStamp = 0;
     return Key;
 }
 
@@ -275,7 +277,7 @@ DwmGpuSceneOcclusion(const DWM_WIN *Windows, ULONG Count,
         if (Captures || Window->Generation == 0 || Window->BaseUpdateId == 0 ||
             Window->AnimFlags != 0 ||
             (Window->LayerFlags & (DWM_LWA_COLORKEY | DWM_WINDOW_SHAPED)) ||
-            (Window->LayerFlags & (DWM_WINDOW_PREMULTIPLIED_ALPHA | DWM_WINDOW_FRAME_ALPHA)) ||
+            (Window->LayerFlags & (DWM_WINDOW_PREMULTIPLIED_ALPHA | DWM_WINDOW_CLIENT_ALPHA | DWM_WINDOW_FRAME_ALPHA)) ||
             (Window->BlurFlags & DWM_BLUR_ENABLE) ||
             (Window->ChromeFlags & (DWM_CHROME_NO_REDIRECTION | DWM_CHROME_DWM_CAPTION)) != 0 ||
             ((Window->LayerFlags & DWM_LWA_ALPHA) && Window->Alpha < 255) ||

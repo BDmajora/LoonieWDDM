@@ -47,7 +47,6 @@ Admit(ULONG Index, ULONGLONG Owner, LONG Priority, ULONG Flags)
     return Fence;
 }
 
-/* Returns the packet that went to the hardware, 0 for none */
 static ULONG
 Dispatch(ULONG *Fence)
 {
@@ -159,7 +158,6 @@ TestWindowsOrder(VOID)
     HOST_CHECK(Core.Engines[0].State == Dxgmms2EngineIdle);
 }
 
-/* A preempted buffer that has no fence yet holds back neither the completion nor the start of other work */
 static VOID
 TestOthersPass(VOID)
 {
@@ -194,7 +192,6 @@ TestOthersPass(VOID)
     HOST_CHECK(Dxgmms2SchedCoreIsIdle(&Core));
 }
 
-/* Paging work is resubmitted first and keeps its fence */
 static VOID
 TestPagingKeepsFence(VOID)
 {
@@ -219,7 +216,6 @@ TestPagingKeepsFence(VOID)
     HOST_CHECK(Dxgmms2SchedCoreIsIdle(&Core));
 }
 
-/* New fences fit around a paging packet whose fence is already in its commands */
 static VOID
 TestRenewAroundPaging(VOID)
 {
@@ -254,7 +250,6 @@ TestRenewAroundPaging(VOID)
     HOST_CHECK(Dxgmms2SchedCoreIsIdle(&Core));
 }
 
-/* Equal priority, paging on the engine and a free hardware slot never cause a preemption */
 static VOID
 TestNoPreemption(VOID)
 {
@@ -284,7 +279,6 @@ TestNoPreemption(VOID)
     HOST_CHECK(!Dxgmms2SchedCoreWantsPreemption(&Core, 0));
 }
 
-/* A context that goes away takes its preempted work with it, with or without a new fence */
 static VOID
 TestCancelPreempted(VOID)
 {
@@ -338,7 +332,6 @@ CheckQueue(VOID)
     HOST_CHECK(Count == Core.TotalPackets && Count == Core.Engines[0].PendingPacketCount);
 }
 
-/* Contexts, priorities, paging, preemptions and completions in random order */
 static VOID
 TestRandom(ULONG Seed)
 {

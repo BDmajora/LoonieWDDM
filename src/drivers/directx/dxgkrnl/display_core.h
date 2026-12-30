@@ -137,7 +137,6 @@ DxgkVidPnCoreDriverTurnsScanout(
     return !Support.Identity && (Support.Rotate90 || Support.Rotate270);
 }
 
-/* The quarter turns between the desktop and the source of a path; every copy to the primary makes them */
 FORCEINLINE
 ULONG
 DxgkVidPnCorePathTurn(
@@ -152,7 +151,6 @@ DxgkVidPnCorePathTurn(
     return (ULONG)(Rotation - D3DKMDT_VPPR_IDENTITY);
 }
 
-/* Between the size of a source and that of the desktop it shows, in both directions */
 FORCEINLINE
 VOID
 DxgkVidPnCoreTurnSize(
@@ -170,7 +168,6 @@ DxgkVidPnCoreTurnSize(
     *Height = Swap;
 }
 
-/* The pixel of the primary that shows a pixel of a Width x Height desktop */
 FORCEINLINE
 VOID
 DxgkVidPnCoreTurnPixel(

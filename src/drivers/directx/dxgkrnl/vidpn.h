@@ -156,6 +156,8 @@ typedef struct _DXGKP_VIDPN_SOURCE_OWNER
 
     /* The device that owns only the emulated state of the source; OwnerType is never EMULATED */
     PDXGKRNL_DEVICE                 EmulatedDevice;
+
+    PDXGKRNL_DEVICE                 GammaDevice;
 } DXGKP_VIDPN_SOURCE_OWNER, *PDXGKP_VIDPN_SOURCE_OWNER;
 
 /*
@@ -176,6 +178,10 @@ DxgkpSetCompositorSourceOwner(
     _In_ CONST struct _RXGK_SETCOMPOSITORSOURCEOWNER_PACKET *Packet);
 
 struct _RXGK_LENDSOURCE_PACKET;
+NTSTATUS
+DxgkpTakeSource(
+    _In_ CONST struct _RXGK_LENDSOURCE_PACKET *Packet);
+
 NTSTATUS
 DxgkpLendSource(
     _In_ CONST struct _RXGK_LENDSOURCE_PACKET *Packet);
@@ -257,6 +263,11 @@ DxgkVidPnQuerySourceOwner(
     _In_ PDXGKRNL_ADAPTER Adapter,
     _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId,
     _Out_opt_ PBOOLEAN Exclusive);
+
+PDXGKRNL_DEVICE
+DxgkVidPnQueryGammaDevice(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
 
 NTSTATUS
 DxgkVidPnReleaseProcessOwners(
@@ -391,6 +402,11 @@ typedef struct _DXGKP_VIDPN
      * use the arrays directly. */
 } DXGKP_VIDPN, *PDXGKP_VIDPN;
 
+VOID
+DxgkGammaTimingsSet(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKP_VIDPN VidPn);
+
 ULONG
 DxgkVidPnPathTurn(
     _In_ PDXGKP_VIDPN VidPn,
@@ -456,7 +472,6 @@ DxgkVidPnFindFasterListedMode(
     _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
     _Out_ PSIZE_T TargetMode);
 
-/* The timing TargetId is pinned to, or NULL */
 CONST D3DKMDT_VIDEO_SIGNAL_INFO *
 DxgkVidPnFindPinnedTiming(
     _In_ PDXGKP_VIDPN VidPn,

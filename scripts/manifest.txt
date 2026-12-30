@@ -1,4 +1,4 @@
-# Paths copied from the LiberNT tree into src/, relative to its root. A line starting with ! is left out.
+# Paths copied from the LiberNT tree into src/, relative to its root. A line starting with ! is left out of src/, one starting with - also of patches/.
 drivers/directx/CMakeLists.txt
 drivers/directx/wddm_cleanroom_gate.h
 drivers/directx/dxgkrnl
@@ -36,6 +36,10 @@ sdk/include/psdk/d3dukmdt.h
 sdk/include/libernt/rddm
 sdk/include/libernt/drivers/directx
 base/applications/systemsettings/page_system.cpp
+drivers/bus/pci/rebar.c
+drivers/bus/pci/express.c
+sdk/include/libernt/pcirebar.h
+subsystems/win/win32k/gdi/eng/device.c
 modules/rostests/wddm
 modules/rostests/kmtests/directx
 modules/rostests/apitests/d3dkmt
@@ -46,4 +50,19 @@ submodules/host-tests/cdd
 submodules/host-tests/ddraw
 submodules/host-tests/win32k
 submodules/host-tests/hostwdk
+submodules/host-tests/pci
 media/doc/WDDM.md
+# The ACPI driver and the compositor's own tests are separate work
+-drivers/bus/acpi
+-drivers/acpi
+-modules/rostests/acpi
+-modules/rostests/apitests/acpi
+-modules/rostests/apitests/dcomp
+-modules/rostests/apitests/dwmstack
+-submodules/host-tests/acpica
+-submodules/host-tests/acpiids
+-submodules/host-tests/composition
+-submodules/host-tests/redirection
+-media/doc/ACPI.md
+-media/doc/DWM.md
+!submodules/host-tests/pci/boot-resource-window-test.py

@@ -17,8 +17,8 @@ typedef struct _DXGK_MEMORY_GATE
     LIST_ENTRY Waiters;
     KEVENT     Idle;        /* set while Running is zero */
     LONG       Running;     /* packets past the gate, and passes given to waiters */
-    LONG       Holds;       /* evictions in progress */
-    LONG       Missing;     /* allocations the device references that are swapped out */
+    LONG       Holds;
+    LONG       Missing;
 } DXGK_MEMORY_GATE, *PDXGK_MEMORY_GATE;
 
 typedef struct _DXGK_MEMORY_GATE_WAITER
@@ -49,4 +49,4 @@ BOOLEAN DxgkMemoryGateIsMissing(_Inout_ PDXGK_MEMORY_GATE Gate);
 /* Takes one waiter off an open gate and gives it a pass; Force opens the gate for a device that has failed. */
 PDXGK_MEMORY_GATE_WAITER DxgkMemoryGateGrantNext(_Inout_ PDXGK_MEMORY_GATE Gate, _In_ BOOLEAN Force);
 
-#endif /* _DXGK_MEMORY_GATE_CORE_H_ */
+#endif

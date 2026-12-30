@@ -156,6 +156,54 @@ DxgkpPagingMonitoredFenceSignalSupported(
 }
 #endif
 
+VOID
+DxgkPagingFillApertureMap(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ CONST DXGKRNL_PAGING_OP *Op,
+    _Inout_ DXGKARG_BUILDPAGINGBUFFER *BuildArgs)
+{
+    ULONG Pages;
+
+    ASSERT(Op->SourceMdl != NULL);
+    ASSERT(Op->SourceMemory != NULL);
+    ASSERT(Adapter->Remap == NULL || Adapter->MapsAperturePages);
+
+    if (!Adapter->MapsAperturePages)
+    {
+        BuildArgs->Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT;
+        BuildArgs->MapApertureSegment.hDevice = Op->hMiniportDevice;
+        BuildArgs->MapApertureSegment.hAllocation = Op->hMiniportAllocation;
+        BuildArgs->MapApertureSegment.SegmentId = Op->DestinationSegmentId;
+        BuildArgs->MapApertureSegment.OffsetInPages = Op->OffsetInPages;
+        BuildArgs->MapApertureSegment.NumberOfPages = Op->NumberOfPages;
+        BuildArgs->MapApertureSegment.pMdl = Op->SourceMdl;
+        BuildArgs->MapApertureSegment.MdlOffset = Op->MdlOffset;
+        return;
+    }
+
+    C_ASSERT(sizeof(DXGK_PAGE_NUMBER) == sizeof(PFN_NUMBER));
+    Pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Op->SourceMdl), MmGetMdlByteCount(Op->SourceMdl));
+    ASSERT(Op->MdlOffset + Op->NumberOfPages <= Pages);
+    BuildArgs->Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT2;
+    BuildArgs->MapApertureSegment2.hDevice = Op->hMiniportDevice;
+    BuildArgs->MapApertureSegment2.hAllocation = Op->hMiniportAllocation;
+    BuildArgs->MapApertureSegment2.SegmentId = Op->DestinationSegmentId;
+    BuildArgs->MapApertureSegment2.OffsetInPages = Op->OffsetInPages;
+    BuildArgs->MapApertureSegment2.NumberOfPages = Op->NumberOfPages;
+    BuildArgs->MapApertureSegment2.AdlOffset = Op->MdlOffset;
+    BuildArgs->MapApertureSegment2.Adl.PageCount = Pages;
+    if (Adapter->Remap != NULL)
+    {
+        BuildArgs->MapApertureSegment2.Adl.Flags.Contiguous = 1;
+        BuildArgs->MapApertureSegment2.Adl.BasePageNumber =
+            (DXGK_PAGE_NUMBER)(DxgkGetDeviceAddress(Adapter, Op->SourceMemory).QuadPart >> PAGE_SHIFT);
+    }
+    else
+    {
+        BuildArgs->MapApertureSegment2.Adl.Pages = (const DXGK_PAGE_NUMBER *)MmGetMdlPfnArray(Op->SourceMdl);
+    }
+}
+
 /*
  * Idle: the allocation was made idle for this one build call after the
  * miniport refused it with STATUS_GRAPHICS_ALLOCATION_BUSY.
@@ -213,14 +261,7 @@ DxgkpPagingFillBuildArgs(
             break;
 
         case DxgkPagingOpMapAperture:
-            BuildArgs->Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT;
-            BuildArgs->MapApertureSegment.hDevice = Op->hMiniportDevice;
-            BuildArgs->MapApertureSegment.hAllocation = Op->hMiniportAllocation;
-            BuildArgs->MapApertureSegment.SegmentId = Op->DestinationSegmentId;
-            BuildArgs->MapApertureSegment.OffsetInPages = Op->OffsetInPages;
-            BuildArgs->MapApertureSegment.NumberOfPages = Op->NumberOfPages;
-            BuildArgs->MapApertureSegment.pMdl = Op->SourceMdl;
-            BuildArgs->MapApertureSegment.MdlOffset = Op->MdlOffset;
+            DxgkPagingFillApertureMap(Adapter, Op, BuildArgs);
             DxgkVidMmNoteApertureOp(Adapter, TRUE, Op->DestinationSegmentId, Op->OffsetInPages, Op->NumberOfPages, Op->hMiniportAllocation, NULL);
             break;
 
@@ -1586,7 +1627,7 @@ DxgkpPagingReleaseApertureBuffer(
                                      (ULONGLONG)(ULONG_PTR)DmaBuffer);
     }
     DmaBuffer->SegmentId = 0;
-    DmaBuffer->SegmentAddress = MmGetPhysicalAddress(DmaBuffer->VirtualAddress);
+    DmaBuffer->SegmentAddress = DxgkGetDeviceAddress(Adapter, DmaBuffer->VirtualAddress);
     DxgkFreeDmaBuffer(DmaBuffer);
 }
 
@@ -1696,6 +1737,7 @@ DxgkpPagingAddApertureBuffer(
     Op.OffsetInPages = (SIZE_T)(Offset / PAGE_SIZE);
     Op.NumberOfPages = MapBytes / PAGE_SIZE;
     Op.SourceMdl = Mdl;
+    Op.SourceMemory = DmaBuffer->VirtualAddress;
     RtlZeroMemory(&BuildArgs, sizeof(BuildArgs));
     DxgkpPagingPrepareBuildBuffer(Adapter,
                                   DmaBuffer,

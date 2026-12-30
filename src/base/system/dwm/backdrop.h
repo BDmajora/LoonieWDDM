@@ -95,7 +95,8 @@ DwmBackdropWindowBlends(const DWM_WIN *Window)
     return Window->BaseUpdateId == 0 ||
            (Window->ChromeFlags & (DWM_CHROME_NO_REDIRECTION | DWM_CHROME_DWM_CAPTION)) != 0 ||
            DwmBackdropIsShellWindowGlass(Window) ||
-           (Window->LayerFlags & (DWM_WINDOW_FRAME_ALPHA | DWM_WINDOW_PREMULTIPLIED_ALPHA | DWM_LWA_COLORKEY)) != 0 ||
+           (Window->LayerFlags & (DWM_WINDOW_FRAME_ALPHA | DWM_WINDOW_PREMULTIPLIED_ALPHA | DWM_WINDOW_CLIENT_ALPHA |
+                                 DWM_LWA_COLORKEY)) != 0 ||
            (Window->BlurFlags & DWM_BLUR_ENABLE) != 0;
 }
 

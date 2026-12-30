@@ -68,7 +68,6 @@ static void WriteHead(const SCREEN *Screen, ULONG Register, ULONG Value)
     GpuWrite(Screen->Client.Gpu, TESTGPU_HEAD(Screen->Head, Register), Value);
 }
 
-/* The interface of the driver decides which of the two calls sets a mode */
 static void WaitForModeSet(const GPU *Gpu, CALLS *Calls, LONG64 First)
 {
     const TESTGPU_TRACE_RECORD *Record;
@@ -86,7 +85,6 @@ static void WaitForModeSet(const GPU *Gpu, CALLS *Calls, LONG64 First)
     }
 }
 
-/* A driver with overlay planes gets its flips through the plane call */
 static void WaitForFlipCalls(const GPU *Gpu, CALLS *Calls, LONG64 First, ULONG Count)
 {
     ULONG Index, Finished;
@@ -235,8 +233,6 @@ static void DestroyScreen(SCREEN *Screen)
     DestroyClient(&Screen->Client);
 }
 
-/* The call that a flip reaches the driver with */
-
 static LONG Shown(const SCREEN *Screen)
 {
     ULONG Crc = ReadHead(Screen, TESTGPU_HEAD_CRC), Index;
@@ -334,7 +330,6 @@ static void EndTest(SCREEN *Screen, LONG64 First, const char *Name)
     DestroyScreen(Screen);
 }
 
-/* Flips queue up while no vertical blank comes, and then each one is shown for exactly one refresh */
 static void test_queued_flips(const GPU *Gpu)
 {
     LONG64 First;
@@ -361,10 +356,7 @@ static void test_queued_flips(const GPU *Gpu)
     EndTest(&Screen, First, "queued flips");
 }
 
-/*
- * A mode set comes after the flips presented before it, whether the device already has them or not.
- * They cost nobody the device, and flips made after it still wait for the vertical blank.
- */
+/* A mode set comes after the flips presented before it, whether the device already has them or not */
 typedef struct _MODE_SET
 {
     SCREEN *Screen;
@@ -606,7 +598,6 @@ static void HoldScreen(const GPU *Gpu, const char *Ready)
     WaitForSingleObject(GetCurrentProcess(), INFINITE);
 }
 
-/* A process that dies with the screen and flips in the queue leaves neither memory nor a source behind */
 static void test_killed_owner(const GPU *Gpu, const char *Program)
 {
     const char Name[] = "wddmgpu_test_screen_held";
@@ -667,7 +658,6 @@ static void test_killed_owner(const GPU *Gpu, const char *Program)
     }
 }
 
-/* A process that gives all its sources back lives on without a picture on the screen */
 static void test_released_owner(const GPU *Gpu)
 {
     LONG64 First;
@@ -699,7 +689,6 @@ static void test_released_owner(const GPU *Gpu)
     EndTest(&Screen, First, "released owner");
 }
 
-/* The flip shows at the next refresh, which this waits for */
 static void FlipAndCheck(SCREEN *Screen, ULONG Buffer, const char *When)
 {
     LONG64 First = GpuMark(Screen->Client.Gpu);
@@ -823,7 +812,6 @@ static void test_lost_primary(SCREEN *Screen, PRIMARY_USE Use, BOOL OtherDevice,
         DestroyClient(&Other);
 }
 
-/* A new monitor extends the desktop */
 static void ConnectSecond(const GPU *Gpu)
 {
     LONG64 First = GpuMark(Gpu);
@@ -846,7 +834,6 @@ static void ConnectSecond(const GPU *Gpu)
     FreeCalls(&Calls);
 }
 
-/* Each monitor shows its own flips at its own refreshes */
 static void test_two_heads(const GPU *Gpu)
 {
     SCREEN Screens[2];
@@ -926,7 +913,6 @@ static void test_two_heads(const GPU *Gpu)
     DestroyScreen(&Screens[0]);
 }
 
-/* Whether a device that has just taken a source has to set a mode before it flips */
 static void test_new_owner(SCREEN *Screen, BOOL Lose, const char *What)
 {
     D3DKMT_HANDLE Primary;
@@ -1049,7 +1035,70 @@ static void test_owner_sequences(const GPU *Gpu)
     }
 }
 
-/* Only a source of the desktop's topology can be owned */
+/* The compositor shows the desktop on the source: A asks for it, then A or B, then B gives back and A asks for exclusive ownership */
+START_TEST(composedowner)
+{
+    static const struct
+    {
+        D3DKMT_VIDPNSOURCEOWNER_TYPE First, Second;
+        BOOL Other;
+        NTSTATUS FirstStatus, SecondStatus, Last;
+    } Sequences[] =
+    {
+        { SHARED, SHARED, FALSE, IN_USE, IN_USE, 0 },
+        { SHARED, SHARED, TRUE, IN_USE, IN_USE, 0 },
+        { SHARED, EXCLUSIVE, FALSE, IN_USE, 0, 0 },
+        { SHARED, EXCLUSIVE, TRUE, IN_USE, 0, 0 },
+        { SHARED, EMULATED, FALSE, IN_USE, 0, INVALID },
+        { SHARED, EMULATED, TRUE, IN_USE, 0, 0 },
+        { EXCLUSIVE, SHARED, FALSE, 0, INVALID, 0 },
+        { EXCLUSIVE, SHARED, TRUE, 0, IN_USE, 0 },
+        { EXCLUSIVE, EXCLUSIVE, FALSE, 0, 0, 0 },
+        { EXCLUSIVE, EXCLUSIVE, TRUE, 0, IN_USE, 0 },
+        { EXCLUSIVE, EMULATED, FALSE, 0, INVALID, 0 },
+        { EXCLUSIVE, EMULATED, TRUE, 0, IN_USE, 0 },
+        { EMULATED, SHARED, FALSE, 0, IN_USE, INVALID },
+        { EMULATED, SHARED, TRUE, 0, IN_USE, INVALID },
+        { EMULATED, EXCLUSIVE, FALSE, 0, INVALID, INVALID },
+        { EMULATED, EXCLUSIVE, TRUE, 0, IN_USE, INVALID },
+        { EMULATED, EMULATED, FALSE, 0, 0, INVALID },
+        { EMULATED, EMULATED, TRUE, 0, IN_USE, INVALID },
+    };
+    NTSTATUS First, Second, Last;
+    CLIENT A, B;
+    ULONG i;
+    GPU Gpu;
+
+    if (!OpenHead(&Gpu))
+        return;
+    Connect(&Gpu, 0);
+    WaitForPicture(&Gpu, 0);
+    for (i = 0; i < ARRAYSIZE(Sequences); i++)
+    {
+        if (!CreateClient(&A, &Gpu, 0))
+            break;
+        if (!CreateClient(&B, &Gpu, 0))
+        {
+            DestroyClient(&A);
+            break;
+        }
+        /* The compositor needs a while to take the source back */
+        while (SetOwner(&A, 0, SHARED) != IN_USE)
+            SetOwner(&A, 0, D3DKMT_VIDPNSOURCEOWNER_UNOWNED);
+        First = SetOwner(&A, 0, Sequences[i].First);
+        Second = SetOwner(Sequences[i].Other ? &B : &A, 0, Sequences[i].Second);
+        SetOwner(&B, 0, D3DKMT_VIDPNSOURCEOWNER_UNOWNED);
+        Last = SetOwner(&A, 0, EXCLUSIVE);
+        ok(First == Sequences[i].FirstStatus && Second == Sequences[i].SecondStatus && Last == Sequences[i].Last,
+           "A as %d, %s as %d: %08lx, %08lx, A %08lx; expected %08lx, %08lx, A %08lx\n", Sequences[i].First,
+           Sequences[i].Other ? "B" : "A", Sequences[i].Second, First, Second, Last, Sequences[i].FirstStatus,
+           Sequences[i].SecondStatus, Sequences[i].Last);
+        DestroyClient(&A);
+        DestroyClient(&B);
+    }
+    GpuClose(&Gpu);
+}
+
 static void test_ownable_sources(const GPU *Gpu)
 {
     NTSTATUS Status;
@@ -1083,7 +1132,9 @@ static void test_ownable_sources(const GPU *Gpu)
     Connect(Gpu, 0);
 }
 
-/* The GPU is disabled while a program shows its own pictures */
+static LONG WaitForExtend(void);
+static void PumpMessages(void);
+
 static void test_disabled_screen(GPU *Gpu)
 {
     SCREEN Screen;
@@ -1125,6 +1176,40 @@ static void test_disabled_screen(GPU *Gpu)
     Step(&Screen);
     FlipAndCheck(&Screen, 1, "after the GPU is enabled");
     DestroyScreen(&Screen);
+}
+
+/* Windows closes the display that is off the desktop first, then takes the other one off the desktop */
+static void test_partly_shown_card(GPU *Gpu)
+{
+    DEVMODEW Off = { .dmSize = sizeof(Off), .dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT };
+    ULONG Device, Source;
+    WCHAR Name[32];
+    LONG Error;
+
+    if (!FindDevice(&Device))
+    {
+        ok(FALSE, "The GPU has no device\n");
+        return;
+    }
+    for (Source = 0; Source < 2; Source++)
+    {
+        ConnectSecond(Gpu);
+        Error = WaitForExtend();
+        ok(Error == ERROR_SUCCESS, "Extending the desktop returned %ld\n", Error);
+        if (!FindOutput(Gpu, Source, Name))
+        {
+            ok(FALSE, "Source %lu has no display device\n", Source);
+            return;
+        }
+        while ((Error = ChangeDisplaySettingsExW(Name, &Off, NULL, CDS_UPDATEREGISTRY, NULL)) == DISP_CHANGE_FAILED)
+            PumpMessages();
+        ok(Error == DISP_CHANGE_SUCCESSFUL, "Taking source %lu off the desktop returned %ld\n", Source, Error);
+        SwitchDevice(Device, FALSE);
+        SwitchDevice(Device, TRUE);
+        while (!GpuOpen(Gpu))
+            Sleep(1);
+        ok(GpuRead(Gpu, TESTGPU_REG_STOP_HEADS) == 0, "Source %lu off: the driver was stopped with lit heads\n", Source);
+    }
 }
 
 static ULONG FindSourceCall(const CALLS *Calls, ULONG Index, TESTGPU_DDI Ddi, ULONG Source)
@@ -1683,6 +1768,7 @@ FLIP_TEST(dropped, test_dropped_flip)
 FLIP_TEST(released, test_released_owner)
 FLIP_TEST(sizes, test_sizes)
 FLIP_TEST(disabled, test_disabled_screen)
+FLIP_TEST(partly, test_partly_shown_card)
 
 START_TEST(heads)
 {
@@ -1865,7 +1951,7 @@ static RAMP CheckRamp(const GPU *Gpu, LONG64 First, ULONG64 Type, ULONG64 Value,
     {
         const TESTGPU_TRACE_RECORD *Record = &Calls.Records[Index];
 
-        if (Record->Ddi != TestGpuUpdateActiveVidPnPresentPath || Record->Arguments[0] != 0)
+        if ((Record->Ddi != TestGpuUpdateActiveVidPnPresentPath && Record->Ddi != TestGpuSetTargetGamma) || Record->Arguments[0] != 0)
             continue;
         Ramp.Type = Record->Arguments[2];
         Ramp.Value = Record->Arguments[4];
@@ -1955,7 +2041,7 @@ static void test_gamma(const GPU *Gpu)
     D3DKMT_SETGAMMARAMP Args = {0};
     SCREEN Screen;
     LONG64 First;
-    NTSTATUS Status;
+    NTSTATUS Adjusted, Status;
     ULONG Index;
 
     Connect(Gpu, 0);
@@ -2024,10 +2110,14 @@ static void test_gamma(const GPU *Gpu)
     CheckRamp(Gpu, First, D3DDDI_GAMMARAMP_RGB256x3x16, 30 * 128, "the source taken again");
     SetOwner(&Screen.Client, 0, D3DKMT_VIDPNSOURCEOWNER_UNOWNED);
     First = GpuMark(Gpu);
-    SetOwner(&Screen.Client, 0, D3DKMT_VIDPNSOURCEOWNER_SHARED);
-    CheckRamp(Gpu, First, D3DDDI_GAMMARAMP_RGB256x3x16, 30 * 128, "the source shared");
-    Status = AdjustRamp(Gpu, 1, 0);
-    ok(Status == STATUS_INVALID_PARAMETER, "Adjusting a shared source returned %08lx\n", Status);
+    Status = SetOwner(&Screen.Client, 0, D3DKMT_VIDPNSOURCEOWNER_SHARED);
+    /* The compositor may have taken the source back first */
+    ok(Status == STATUS_SUCCESS || Status == STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE, "Sharing the source returned %08lx\n", Status);
+    if (Status == STATUS_SUCCESS)
+        CheckRamp(Gpu, First, D3DDDI_GAMMARAMP_RGB256x3x16, 30 * 128, "the source shared");
+    ok((Adjusted = AdjustRamp(Gpu, 1, 0)) == STATUS_INVALID_PARAMETER, "Adjusting a shared source returned %08lx\n", Adjusted);
+    if (Status == STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE)
+        SetOwner(&Screen.Client, 0, D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE);
     First = GpuMark(Gpu);
     DestroyScreen(&Screen);
     CheckRamp(Gpu, First, D3DDDI_GAMMARAMP_RGB256x3x16, NORMAL_RAMP, "the device destroyed");
@@ -2138,7 +2228,6 @@ static void test_polls(const GPU *Gpu)
     }
 }
 
-/* The desktop draws its picture again without anything having changed in it */
 void WaitForPicture(const GPU *Gpu, ULONG Head)
 {
     MSG Message;
@@ -2200,7 +2289,6 @@ static void test_releases(const GPU *Gpu)
         DestroyScreen(&Screen);
         WaitForDesktop(Gpu);
         trace("the desktop is back after source %lu\n", Head);
-        /* The owner leaves without having given the source back */
         if (!CreateScreen(&Screen, Gpu, Head, 1024, 768))
             return;
         Step(&Screen);
@@ -2275,7 +2363,6 @@ HWND CoverMonitor(const GPU *Gpu, ULONG Head, const COLORREF *Color, DEVMODEW *M
     return Window;
 }
 
-/* The taskbar of the monitor at Position, NULL without one */
 HWND FindTaskbar(POINTL Position)
 {
     POINT Corner = {Position.x, Position.y};
@@ -2301,7 +2388,6 @@ static void FillWindow(HWND Window, const COLORREF *Color)
         DispatchMessageW(&Message);
 }
 
-/* What windows draw is what each monitor scans out, also after another program had it for itself */
 static void test_desktop(const GPU *Gpu)
 {
     static const COLORREF Colors[] = {RGB(16, 32, 48), RGB(255, 255, 255), RGB(200, 0, 90)};
@@ -2467,8 +2553,7 @@ static HWND PlaceWindow(DWORD Style, HWND Parent, LONG X, LONG Y)
 
 #define EITHER_ANSWER ((NTSTATUS)0xFFFFFFFF)
 
-/* A visible window that lies entirely on one exclusively owned source, frame included, is occluded.
- * Windows 11 gives both answers for a window without anything on the screen, from one call to the next. */
+/* Windows 11 gives both answers for a window without anything on the screen, from one call to the next */
 static NTSTATUS ExpectedOcclusion(HWND Window, const RECT *Monitors, ULONG Owned)
 {
     RECT Rect, Both;
@@ -2783,7 +2868,6 @@ static BOOL IsOurs(const GPU *Gpu, const LUID *Adapter)
     return !memcmp(Adapter, &Gpu->Luid, sizeof(LUID));
 }
 
-/* The active path of each monitor of the test GPU with its modes, and how many there are */
 static ULONG QueryHeads(const GPU *Gpu, DISPLAYCONFIG_PATH_INFO *Heads, DISPLAYCONFIG_MODE_INFO *Sources, DISPLAYCONFIG_MODE_INFO *Targets)
 {
     DISPLAYCONFIG_PATH_INFO Paths[16];
@@ -2938,7 +3022,6 @@ static LONG WaitForExtend(void)
     return Error;
 }
 
-/* Both monitors of a clone show the game, which runs at the refresh rate of the first one */
 static void CheckClonedGame(const GPU *Gpu, const char *When)
 {
     ULONG Index, Buffer, Control;
@@ -2970,8 +3053,7 @@ static void CheckClonedGame(const GPU *Gpu, const char *When)
     DestroyScreen(&Screen);
 }
 
-/* What a window paints while the layout changes can be lost, so it paints until both monitors of the clone show it.
- * FALSE without a compositor: the one of Windows 11 does not run when the test GPU, which has no Direct3D driver, has the main display */
+/* What a window paints while the layout changes can be lost, so it paints until both monitors show it */
 static BOOL WaitForClonedColor(const GPU *Gpu, HWND Window, const COLORREF *Color)
 {
     ULONG Pixel = GetRValue(*Color) << 16 | GetGValue(*Color) << 8 | GetBValue(*Color);
@@ -2994,7 +3076,6 @@ static BOOL WaitForClonedColor(const GPU *Gpu, HWND Window, const COLORREF *Colo
     return TRUE;
 }
 
-/* One picture on two monitors, each at the refresh rate it has */
 static void WaitForHeads(const GPU *Gpu, ULONG Count)
 {
     DISPLAYCONFIG_MODE_INFO Sources[2], Targets[2];
@@ -3007,7 +3088,6 @@ static void WaitForHeads(const GPU *Gpu, ULONG Count)
     }
 }
 
-/* Each monitor of a clone goes on alone at its own rate, and the clone comes back with the other one */
 static void CheckReplug(const GPU *Gpu)
 {
     DISPLAYCONFIG_MODE_INFO Sources[2], Targets[2];
@@ -3285,7 +3365,6 @@ static ULONG BuildDescriptor(MONITOR Monitor, UCHAR *Edid)
     return Length;
 }
 
-/* Replaces the second monitor */
 static void ReplaceMonitor(const GPU *Gpu, MONITOR Monitor)
 {
     ULONG64 Buffer[(FIELD_OFFSET(TESTGPU_ESCAPE, Records) + TESTGPU_DESCRIPTOR_SIZE) / sizeof(ULONG64) + 1] = {0};
@@ -3371,8 +3450,7 @@ static ULONG BuildLinkDescriptor(LINK Link, UCHAR *Edid)
     return Length;
 }
 
-/* Replaces the second monitor with one of the given color depth; with none it has EDID 1.3, which does not tell it.
- * HdmiDepths are the flags of the HDMI vendor block, 0 for a monitor without one */
+/* EDID 1.3, used without a color depth, does not tell one; HdmiDepths are the flags of the HDMI vendor block */
 void ShowColorMonitor(const GPU *Gpu, BOOL WideColors, BOOL Pq, ULONG Bits, UCHAR HdmiDepths)
 {
     const UCHAR Hdmi[] = {0x67, 0x03, 0x0C, 0x00, 0x10, 0x00, HdmiDepths, 0x3C};
@@ -3634,7 +3712,6 @@ static void test_lists(const GPU *Gpu)
 #define TURN_BACK   0x203040
 #define TURN_CORNER 0xF0A010
 
-/* What the monitor has to show: a corner of 100x50 pixels at the top left of a desktop turned by Turn quarters */
 static ULONG TurnedPicture(ULONG Turn, ULONG Alpha)
 {
     ULONG Crc = 0xFFFFFFFF, X, Y, Column, Row, Bit;
@@ -3701,7 +3778,6 @@ static void CheckTurnedPicture(const GPU *Gpu, ULONG Head, ULONG Turn, const DEV
     DestroyWindow(Window);
 }
 
-/* Adds a mode to a list, once for all of its refresh rates */
 static void ListTurn(char *List, ULONG Width, ULONG Height, ULONG Turn)
 {
     char Entry[40];
@@ -3734,8 +3810,7 @@ static void ListTurns(const GPU *Gpu, ULONG Head, const WCHAR *Name, char *Gdi, 
         ListTurn(Kmt, Modes[Index].Width, Modes[Index].Height, Modes[Index].DisplayOrientation);
 }
 
-/* The source mode, the primary and the signal keep the shape of the monitor. The driver learns the turn from the path and
- * from the flag of each copy, whose rectangles are those of the desktop */
+/* The driver learns the turn from the path and from the flag of each copy, whose rectangles are those of the desktop */
 static void CheckTurn(const GPU *Gpu, ULONG Head, const WCHAR *Name, ULONG Turn, LONG64 First)
 {
     static const char *Lists[] =
@@ -4162,7 +4237,6 @@ START_TEST(rotation)
     GpuClose(&Gpu);
 }
 
-/* A monitor that arrives gets its mode set once */
 static void test_arrivals(const GPU *Gpu)
 {
     ULONG Round, Index, Lit[2], Shown[2];
@@ -4210,7 +4284,6 @@ static void test_arrivals(const GPU *Gpu)
     }
 }
 
-/* Both monitors are there before the first of them has a mode */
 static void test_joint_arrivals(const GPU *Gpu, ULONG Head)
 {
     ULONG Index, Paths = 0, Lit[2] = { 0 };
@@ -4280,7 +4353,6 @@ START_TEST(pointer)
     GpuClose(&Gpu);
 }
 
-/* A flip of the base plane alone, which needs no planes in the driver */
 static NTSTATUS FlipPlane(SCREEN *Screen, ULONG Buffer, D3DDDI_FLIPINTERVAL_TYPE Interval, BOOL TrueImmediate)
 {
     D3DKMT_PRESENT_MULTIPLANE_OVERLAY3 Args = {0};
@@ -4551,7 +4623,6 @@ static void test_intervals(const GPU *Gpu, BOOL Plane)
             Buffer = (Buffer + 1) % BUFFERS;
             Status = Flip(&Screen, Buffer, Index == 0 ? D3DDDI_FLIPINTERVAL_FOUR : D3DDDI_FLIPINTERVAL_IMMEDIATE);
             ok(Status == STATUS_SUCCESS, "Flip %lu on the stepped monitor failed: %08lx\n", Index, Status);
-            /* The immediate flip has to come without another blank */
             WaitForCall(Gpu, &Calls, First, TestGpuSetVidPnSourceAddressMpo3, 0);
             FreeCalls(&Calls);
             if (Index == 0)
@@ -4569,7 +4640,6 @@ static void test_intervals(const GPU *Gpu, BOOL Plane)
     EndTest(&Screen, Start, Name);
 }
 
-/* Queues two planes behind one that waits for its blank and tells which of them the next blank programs */
 static void test_replacing_flips(const GPU *Gpu)
 {
     static const struct
@@ -4604,7 +4674,6 @@ static void test_replacing_flips(const GPU *Gpu)
         }
         WaitForQueuedFlips(&Screen);
         WriteHead(&Screen, TESTGPU_HEAD_CONTROL, ReadHead(&Screen, TESTGPU_HEAD_CONTROL) & ~TESTGPU_CONTROL_MANUAL);
-        /* The last picture is the one from before the first of the three */
         while (ReadHead(&Screen, TESTGPU_HEAD_LATCHED) == Latched || Shown(&Screen) != (LONG)Buffer)
             SwitchToThread();
         while (PresentStats(&Screen).PresentCount != Screen.PresentCount)
@@ -4639,7 +4708,6 @@ START_TEST(intervals)
     GpuClose(&Gpu);
 }
 
-/* The statistics name a present by the count its caller gave it */
 static void test_present_counts(const GPU *Gpu)
 {
     static const struct

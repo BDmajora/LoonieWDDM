@@ -142,7 +142,6 @@ Dpc(VOID)
     KeLowerIrql(OldIrql);
 }
 
-/* Faulted has a bit for every packet that is to be found */
 static VOID
 Check(const char *What, ULONG Faulted)
 {

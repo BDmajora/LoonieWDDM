@@ -45,7 +45,6 @@ typedef struct _DEVICE
     UINT PatchSize;
 } DEVICE;
 
-/* The part of a resource that DXGI moves from one back buffer to the next */
 typedef struct _STORAGE
 {
     D3DKMT_HANDLE Allocation;
@@ -103,7 +102,6 @@ static void Fail(DEVICE *Device, HRESULT Result)
     Device->SetError(Device->Core, Result);
 }
 
-/* 0 for the formats whose pixels this driver neither fills nor copies */
 static UINT PixelSize(DXGI_FORMAT Format)
 {
     switch (Format)
@@ -183,7 +181,6 @@ static SIZE_T Offset(const RESOURCE *Resource, UINT Subresource)
     return Subresource / Resource->Levels * ElementSize(Resource, Resource->Levels) + ElementSize(Resource, Subresource % Resource->Levels);
 }
 
-/* Has the GPU fill a part of Target, or copy it from Source, which starts at SourceOffset */
 static void Draw(DEVICE *Device, const RESOURCE *Target, UINT Subresource, const RECT *Rect, UINT Value, const RESOURCE *Source,
                  SIZE_T SourceOffset, UINT SourcePitch)
 {
@@ -728,7 +725,6 @@ static BOOL APIENTRY Flush(D3D10DDI_HDEVICE Device, UINT Flags)
     return TRUE;
 }
 
-/* What Direct3D 11.0 asks of a format */
 static UINT FormatSupport(DXGI_FORMAT Format)
 {
     const UINT Sample = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
@@ -910,7 +906,13 @@ static HRESULT APIENTRY DxgiPresent(DXGI_DDI_ARG_PRESENT *Args)
 
 static HRESULT APIENTRY DxgiGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *Args)
 {
+    UINT Index;
+
     ZeroMemory(Args->pGammaCapabilities, sizeof(*Args->pGammaCapabilities));
+    Args->pGammaCapabilities->MaxConvertedValue = 1;
+    Args->pGammaCapabilities->NumGammaControlPoints = 256;
+    for (Index = 0; Index < 256; Index++)
+        Args->pGammaCapabilities->ControlPointPositions[Index] = Index / 255.0f;
     return S_OK;
 }
 

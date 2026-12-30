@@ -27,6 +27,7 @@
 #include "presenttrace.h"
 #include "settings.h"
 #include "windowthread.h"
+#include "thumbnail.h"
 #include "visualtree.h"
 
 DWORD_PTR NTAPI NtUserCallOneParam(DWORD_PTR Param, DWORD Routine);
@@ -233,6 +234,7 @@ typedef struct _DWM_GHOST
 
 static DWM_GHOST g_ghosts[DWM_MAX_CLOSED_WINDOWS];
 static DWM_WIN g_stack[DWM_MAX_WINDOWS];
+static DWM_THUMBNAILS g_thumbnails;
 static ULONG g_stackCount;
 
 static VOID
@@ -694,14 +696,40 @@ DwmPrimaryOutputChanged(WCHAR *LastDevice, int *LastDisplays, int Displays)
     return TRUE;
 }
 
+static ULONG g_magnified;
+static DWM_WIN g_lensWindows[DWM_MAX_WINDOWS];
+
+/* The windows a lens shows: all but the ones it names */
+static ULONG
+DwmLensWindows(const DWM_FRAME_HEADER *Frame, const DWM_WIN *Windows, DWM_WIN *Shown)
+{
+    ULONG Count = 0, Index, Other;
+
+    assert(Frame->Count <= DWM_MAX_WINDOWS);
+    for (Index = 0; Index < Frame->Count; ++Index)
+    {
+        for (Other = 0; Other < Frame->LensWindowCount && Other < ARRAYSIZE(Frame->LensWindows); ++Other)
+            if (Frame->LensWindows[Other] == Windows[Index].WindowHandle)
+                break;
+        if (Other == Frame->LensWindowCount)
+            Shown[Count++] = Windows[Index];
+    }
+    return Count;
+}
+
 static BOOL
 DwmPointerUpdate(HDC hdcScreen, const DWM_FRAME_HEADER *Frame)
 {
     BOOL ImageChanged = DwmPointerImageChanged(&g_pointer, Frame->PointerHandle, Frame->PointerStep,
                                                DwmGpuComposeHasPointerImage());
 
-    if (!g_pointer.Composed)
+    RECT Placed = {0, 0, 0, 0};
+
+    if (!g_pointer.Composed && !g_magnified)
+    {
+        DwmGpuComposePlacePointer(&Placed);
         return FALSE;
+    }
     if (ImageChanged)
     {
         g_pointer.Handle = Frame->PointerHandle;
@@ -713,6 +741,10 @@ DwmPointerUpdate(HDC hdcScreen, const DWM_FRAME_HEADER *Frame)
     if (g_pointer.Valid)
         DwmPointerRect(&g_pointer.Rect, Frame->PointerX, Frame->PointerY, g_pointer.HotX, g_pointer.HotY,
                        g_pointer.Width, g_pointer.Height);
+    Placed = g_pointer.Rect;
+    if (g_pointer.Valid)
+        OffsetRect(&Placed, -g_originX, -g_originY);
+    DwmGpuComposePlacePointer(&Placed);
     return ImageChanged || !EqualRect(&g_pointer.Rect, &g_pointer.Drawn);
 }
 
@@ -1092,6 +1124,108 @@ DwmHasNewDxFrame(const DWM_WIN *Windows, ULONG Count)
     return NewFrame;
 }
 
+/* Has a bitmap that a window supplied ready, or its stand-in. The kernel answers with nothing when the window already
+ * supplied another one; the next frame shows that. */
+static BOOL
+DwmPrepareIconic(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle)
+{
+    DWM_ICONIC_REQUEST Request = {0};
+    ULONG *Pixels;
+    BOOL Ready, Read = FALSE;
+
+    if (DwmGpuComposeHasIconicPicture(Window, Kind, Width, Height, Stamp, IconHandle))
+        return TRUE;
+    if (Width <= 0 || Height <= 0 || Width > MAXLONG / 4 / Height)
+        return TRUE;
+    Pixels = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)Width * Height * sizeof(ULONG));
+    if (Pixels == NULL)
+        return TRUE;
+    if (Stamp != 0)
+    {
+        Request.StructSize = sizeof(Request);
+        Request.Action = Kind == DWM_PICTURE_PREVIEW ? DWM_ICONIC_GET_PREVIEW : DWM_ICONIC_GET_THUMBNAIL;
+        Request.Window = Window;
+        Request.Bits = (ULONGLONG)(ULONG_PTR)Pixels;
+        Request.Width = Width;
+        Request.Height = Height;
+        Request.Stamp = Stamp;
+        Read = (LONG)NtUserCallOneParam((DWORD_PTR)&Request, DWM_ROUTINE_ICONIC) >= 0;
+    }
+    Ready = DwmGpuComposeSetIconicPicture(Window, Kind, Width, Height, Stamp, IconHandle, Read ? Pixels : NULL, Pixels);
+    HeapFree(GetProcessHeap(), 0, Pixels);
+    return Ready;
+}
+
+static BOOL
+DwmPrepareSubstitute(const DWM_THUMBNAIL *Thumbnail)
+{
+    return DwmPrepareIconic(Thumbnail->Source, DWM_PICTURE_ICONIC, Thumbnail->Bounds.right, Thumbnail->Bounds.bottom,
+                            Thumbnail->IconicStamp, Thumbnail->IconHandle);
+}
+
+/* Draws the picture of a window, after those of the windows it shows thumbnails of. Changed NULL draws all again. */
+static BOOL
+DwmPrepareThumbnail(const DWM_WIN *Windows, ULONG Count, ULONG Index, const DWM_THUMBNAIL *Thumbnails,
+                    ULONG ThumbnailCount, const BOOL *Changed, BOOL *Prepared, BOOL *Stale)
+{
+    const BYTE *Pixels = NULL;
+    ULONG Other, Source;
+
+    assert(Index < Count);
+    if (Prepared[Index])
+        return TRUE;
+    Prepared[Index] = TRUE;
+    for (Other = 0; Other < ThumbnailCount; ++Other)
+    {
+        if (Thumbnails[Other].Dest != Windows[Index].WindowHandle)
+            continue;
+        if (Thumbnails[Other].Flags & DWM_THUMBNAIL_SUBSTITUTE)
+        {
+            if (!DwmPrepareSubstitute(&Thumbnails[Other]))
+                return FALSE;
+            continue;
+        }
+        Source = DwmThumbnailWindow(Windows, Count, Thumbnails[Other].Source);
+        if (Source < Count &&
+            !DwmPrepareThumbnail(Windows, Count, Source, Thumbnails, ThumbnailCount, Changed, Prepared, Stale))
+            return FALSE;
+    }
+    if (DwmGpuComposeNeedsSurfacePixels(&Windows[Index]) && (Pixels = DwmGetSurfaceView(&Windows[Index])) == NULL)
+    {
+        *Stale = TRUE;
+        return FALSE;
+    }
+    return DwmGpuComposeThumbnailPicture(&Windows[Index], Pixels, Changed == NULL || Changed[Index]);
+}
+
+static BOOL
+DwmPrepareThumbnails(const DWM_WIN *Windows, ULONG Count, const DWM_THUMBNAIL *Thumbnails, ULONG ThumbnailCount,
+                     const BOOL *Changed, BOOL *Stale)
+{
+    static BOOL Prepared[DWM_MAX_WINDOWS];
+    ULONG Index, Source;
+
+    assert(Count <= DWM_MAX_WINDOWS);
+    memset(Prepared, 0, sizeof(Prepared));
+    for (Index = 0; Index < ThumbnailCount; ++Index)
+    {
+        if (!(Thumbnails[Index].Flags & DWM_THUMBNAIL_CONTENT) &&
+            DwmThumbnailWindow(Windows, Count, Thumbnails[Index].Dest) == Count)
+            continue;
+        if (Thumbnails[Index].Flags & DWM_THUMBNAIL_SUBSTITUTE)
+        {
+            if (!DwmPrepareSubstitute(&Thumbnails[Index]))
+                return FALSE;
+            continue;
+        }
+        Source = DwmThumbnailWindow(Windows, Count, Thumbnails[Index].Source);
+        if (Source < Count &&
+            !DwmPrepareThumbnail(Windows, Count, Source, Thumbnails, ThumbnailCount, Changed, Prepared, Stale))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 static HWND
 DwmCreateSettingsWindow(void *Context)
 {
@@ -1121,6 +1255,10 @@ DwmComposeFault(DWM_GPU_FAULTS *Faults, DWORD *RetryLast, ULONG *RetryFailures)
 static void
 DwmComposeLoop(HANDLE hStopEvent)
 {
+    static BOOL windowChanged[DWM_MAX_WINDOWS + 1];
+    const DWM_THUMBNAIL *thumbnails;
+    RECT thumbnailDamage;
+    BOOL thumbnailsChanged;
     LARGE_INTEGER statFrameStart = {{0}};
     LARGE_INTEGER statFetchStart = {{0}};
     LARGE_INTEGER statFetchEnd = {{0}};
@@ -1463,6 +1601,8 @@ DwmComposeLoop(HANDLE hStopEvent)
             hdr->Count > DWM_MAX_WINDOWS ||
             hdr->BlurRectCount > DWM_MAX_BLUR_RECTS ||
             hdr->ShapeRectCount > DWM_MAX_SHAPE_RECTS ||
+            hdr->ThumbnailArrayBase != DWM_THUMBNAILARRAY_BASE ||
+            hdr->ThumbnailCount > DWM_MAX_THUMBNAILS ||
             hdr->ScreenW > MAXLONG || hdr->ScreenH > MAXLONG)
         {
             DwmLog("DWM: invalid frame metadata\n");
@@ -1474,7 +1614,6 @@ DwmComposeLoop(HANDLE hStopEvent)
         {
             gpuDeferred = FALSE;
             occludedService = FALSE;
-            forceFull = TRUE;
         }
 
         if (hdr->FullDamage)
@@ -1482,6 +1621,8 @@ DwmComposeLoop(HANDLE hStopEvent)
         wins = (PDWM_WIN)(g_buf + hdr->WinArrayBase);
         g_DwmShapeRects = (const RECTL *)(g_buf + hdr->ShapeRectArrayBase);
         g_DwmShapeRectTotal = hdr->ShapeRectCount;
+        thumbnails = (const DWM_THUMBNAIL *)(g_buf + hdr->ThumbnailArrayBase);
+        DwmGpuComposeSetThumbnails(thumbnails, hdr->ThumbnailCount);
         for (i = 0; i < hdr->Count; ++i)
         {
             if (wins[i].ShapeRectBase > hdr->ShapeRectCount ||
@@ -1607,8 +1748,29 @@ DwmComposeLoop(HANDLE hStopEvent)
         BOOL dcompAnimating = FALSE;
         ULONGLONG dcompBatchSeq = 0;
 
+        i = hdr->Preview.Window != 0 ? DwmThumbnailWindow(wins, hdr->Count, hdr->Preview.Window) : hdr->Count;
+        if (i < hdr->Count)
+            DwmPreviewWindow(&wins[i], &hdr->Preview);
         DwmVisualTreePull(&dcompBatchSeq, &dcompChanged, &dcompAnimating);
 
+        if (DwmThumbnailContentChanged(&g_thumbnails, wins, hdr->Count, thumbnails, hdr->ThumbnailCount))
+            dcompChanged = TRUE;
+        for (i = 0; i < hdr->Count; ++i)
+        {
+            windowChanged[i] = wins[i].Damaged != 0 ||
+                               ((dcompChanged || dcompAnimating) &&
+                                (wins[i].DCompTargetFlags != 0 || DwmVisualTreeHasWindow(wins[i].WindowHandle)));
+        }
+        thumbnailsChanged = DwmThumbnailsUpdate(&g_thumbnails, wins, hdr->Count, thumbnails, hdr->ThumbnailCount,
+                                                windowChanged, &thumbnailDamage);
+
+        if (hdr->Magnified != g_magnified)
+        {
+            g_magnified = hdr->Magnified;
+            DwmPointerOutputChanged(&g_pointer);
+            forceFull = TRUE;
+        }
+        DwmGpuComposeMagnify(g_magnified ? &hdr->Magnification : NULL, g_originX, g_originY);
         pointerChanged = DwmPointerUpdate(hdcScreen, hdr);
         screenRead = hdr->ScreenReadRequest;
         if (occludedService)
@@ -1617,12 +1779,12 @@ DwmComposeLoop(HANDLE hStopEvent)
             DWORD sinceCompose = GetTickCount() - occludedComposeLast;
 
             /* An occluded output composes readers and commits at once and other updates once per refresh period; the fetch has already consumed a Direct3D frame. */
-            forceFull = TRUE;
             if (screenRead == 0 && (screenMirrorNeeded == 0 || screenMirrorPrimed) &&
                 !dcompChanged && !hdr->DCompPending)
             {
                 if (DwmGpuComposeSkipsOccludedFrame(newDxFrame))
                 {
+                    forceFull = TRUE;
                     for (i = 0; i < hdr->Count; ++i)
                         DwmDxAcknowledgeSurface(&wins[i]);
                     DwmDxIdleFrames(NULL, 0);
@@ -1636,12 +1798,14 @@ DwmComposeLoop(HANDLE hStopEvent)
             occludedComposeLast = GetTickCount();
         }
         if (hdr->Dirty == 0 && !hdr->DCompPending && !dcompChanged && !dcompAnimating &&
-            !forceFull && !pointerChanged && screenRead == 0)
+            !forceFull && !pointerChanged && !thumbnailsChanged && screenRead == 0 && hdr->LensRequest == 0)
         {
             HANDLE WaitHandles[2] = {hStopEvent, hWake};
 
             DwmDxIdleFrames(NULL, 0);
             DwmVisualTreeAcknowledge(dcompBatchSeq);
+            if (gpuDeferred)
+                continue;
             if (MsgWaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE,
                                           hdr->IdleRetryMs != 0 ? hdr->IdleRetryMs : INFINITE,
                                           QS_ALLINPUT) == WAIT_OBJECT_0)
@@ -1651,6 +1815,8 @@ DwmComposeLoop(HANDLE hStopEvent)
 
         if (!DwmGpuComposeIsActive())
         {
+            if (hdr->LensRequest != 0)
+                DwmGpuComposeReadLens((const RECT *)&hdr->LensSource, hdr->LensRequest, FALSE);
             for (i = 0; i < hdr->Count; ++i)
                 DwmDxAcknowledgeSurface(&wins[i]);
             DwmVisualTreeAcknowledge(dcompBatchSeq);
@@ -1662,15 +1828,17 @@ DwmComposeLoop(HANDLE hStopEvent)
 
         {
             LONG pl, pt, pr, pb;
-            BOOL redrawAll = forceFull || backdropStale;
-            BOOL windowDamage = hdr->DmgR > hdr->DmgL && hdr->DmgB > hdr->DmgT;
-            BOOL contentDamage = hdr->ContentR > hdr->ContentL && hdr->ContentB > hdr->ContentT;
-            RECT damageParts[16];
+            const BOOL lens = hdr->LensRequest != 0;
+            BOOL redrawAll = forceFull || backdropStale || lens;
+            PDWM_WIN drawn = wins;
+            ULONG drawnCount = hdr->Count;
+            RECT damageParts[DWM_MAX_DAMAGE_PARTS + 8];
             ULONG damagePartCount = 0;
             BOOL damageOverflow = FALSE;
 
             if (redrawAll ||
-                (!windowDamage && !contentDamage && !pointerChanged && screenRead == 0 && !dcompChanged && !dcompAnimating))
+                (hdr->Damage.Count == 0 && !pointerChanged && screenRead == 0 && !dcompChanged && !dcompAnimating &&
+                 !thumbnailsChanged))
             {
                 pl = 0; pt = 0; pr = g_W; pb = g_H;
             }
@@ -1711,99 +1879,28 @@ DwmComposeLoop(HANDLE hStopEvent)
                         damageOverflow = TRUE;
                     }
                 }
-                if (windowDamage)
+                if (thumbnailsChanged)
                 {
                     DwmUnionDamage(&pl, &pt, &pr, &pb, damageParts, &damagePartCount,
                                    ARRAYSIZE(damageParts), &damageOverflow,
-                                   (LONGLONG)hdr->DmgL - g_originX - g_shadowMarginLeft,
-                                   (LONGLONG)hdr->DmgT - g_originY - g_shadowMarginTop,
-                                   (LONGLONG)hdr->DmgR - g_originX + g_shadowMarginRight,
-                                   (LONGLONG)hdr->DmgB - g_originY + g_shadowMarginBottom);
+                                   (LONGLONG)thumbnailDamage.left - g_originX,
+                                   (LONGLONG)thumbnailDamage.top - g_originY,
+                                   (LONGLONG)thumbnailDamage.right - g_originX,
+                                   (LONGLONG)thumbnailDamage.bottom - g_originY);
                 }
-                if (contentDamage)
+                for (i = 0; i < min(hdr->Damage.Count, DWM_MAX_DAMAGE_PARTS); ++i)
                 {
-                    static struct { ULONG SurfaceId; ULONGLONG UpdateId; } s_dxSeen[DWM_MAX_WINDOWS];
-                    static ULONG s_dxSeenCount;
-                    RECT splitRects[12];
-                    RECT splitUnion = {0, 0, 0, 0};
-                    ULONG splitCount = 0;
-                    BOOL splitExact = TRUE;
+                    const DWM_DAMAGE_PART *Part = &hdr->Damage.Parts[i];
+                    const LONGLONG Shadow = (Part->Flags & DWM_DAMAGE_SHADOW) != 0;
 
-                    for (i = 0; i < hdr->Count; ++i)
-                    {
-                        ULONG k;
-                        ULONGLONG prevId = 0;
-                        BOOL foundPrev = FALSE;
-
-                        if (wins[i].DxGlobalShare == 0 || wins[i].DxUpdateId == 0)
-                            continue;
-                        for (k = 0; k < s_dxSeenCount; ++k)
-                        {
-                            if (s_dxSeen[k].SurfaceId == wins[i].SurfaceId)
-                            {
-                                prevId = s_dxSeen[k].UpdateId;
-                                s_dxSeen[k].UpdateId = wins[i].DxUpdateId;
-                                foundPrev = TRUE;
-                                break;
-                            }
-                        }
-                        if (!foundPrev && s_dxSeenCount < ARRAYSIZE(s_dxSeen))
-                        {
-                            s_dxSeen[s_dxSeenCount].SurfaceId = wins[i].SurfaceId;
-                            s_dxSeen[s_dxSeenCount].UpdateId = wins[i].DxUpdateId;
-                            ++s_dxSeenCount;
-                        }
-                        if (!foundPrev || prevId != wins[i].DxUpdateId)
-                        {
-                            RECT wr = {
-                                wins[i].x + wins[i].DxClientX,
-                                wins[i].y + wins[i].DxClientY,
-                                wins[i].x + wins[i].DxClientX + (LONG)(wins[i].DxDrawWidth ? wins[i].DxDrawWidth : wins[i].DxWidth),
-                                wins[i].y + wins[i].DxClientY + (LONG)(wins[i].DxDrawHeight ? wins[i].DxDrawHeight : wins[i].DxHeight)
-                            };
-                            if (wr.right > wr.left && wr.bottom > wr.top)
-                            {
-                                if (splitCount < ARRAYSIZE(splitRects) &&
-                                    damagePartCount + splitCount + 3 <= ARRAYSIZE(damageParts))
-                                {
-                                    splitRects[splitCount++] = wr;
-                                    UnionRect(&splitUnion, &splitUnion, &wr);
-                                }
-                                else
-                                {
-                                    splitExact = FALSE;
-                                }
-                            }
-                        }
-                    }
-
-                    if (splitExact && splitCount > 1 &&
-                        splitUnion.left <= hdr->ContentL && splitUnion.top <= hdr->ContentT &&
-                        splitUnion.right >= hdr->ContentR && splitUnion.bottom >= hdr->ContentB)
-                    {
-                        ULONG s;
-
-                        for (s = 0; s < splitCount; ++s)
-                        {
-                            DwmUnionDamage(&pl, &pt, &pr, &pb, damageParts, &damagePartCount,
-                                           ARRAYSIZE(damageParts), &damageOverflow,
-                                           (LONGLONG)splitRects[s].left - g_originX,
-                                           (LONGLONG)splitRects[s].top - g_originY,
-                                           (LONGLONG)splitRects[s].right - g_originX,
-                                           (LONGLONG)splitRects[s].bottom - g_originY);
-                        }
-                    }
-                    else
-                    {
-                        DwmUnionDamage(&pl, &pt, &pr, &pb, damageParts, &damagePartCount,
-                                       ARRAYSIZE(damageParts), &damageOverflow,
-                                       (LONGLONG)hdr->ContentL - g_originX,
-                                       (LONGLONG)hdr->ContentT - g_originY,
-                                       (LONGLONG)hdr->ContentR - g_originX,
-                                       (LONGLONG)hdr->ContentB - g_originY);
-                    }
+                    DwmUnionDamage(&pl, &pt, &pr, &pb, damageParts, &damagePartCount,
+                                   ARRAYSIZE(damageParts), &damageOverflow,
+                                   (LONGLONG)Part->Left - g_originX - Shadow * g_shadowMarginLeft,
+                                   (LONGLONG)Part->Top - g_originY - Shadow * g_shadowMarginTop,
+                                   (LONGLONG)Part->Right - g_originX + Shadow * g_shadowMarginRight,
+                                   (LONGLONG)Part->Bottom - g_originY + Shadow * g_shadowMarginBottom);
                 }
-                if (g_pointer.Composed)
+                if (g_pointer.Composed || g_magnified)
                 {
                     DwmUnionDamage(&pl, &pt, &pr, &pb, damageParts, &damagePartCount,
                                    ARRAYSIZE(damageParts), &damageOverflow,
@@ -1867,6 +1964,7 @@ DwmComposeLoop(HANDLE hStopEvent)
                 }
 
                 QueryPerformanceCounter(&statFrameStart);
+                DwmDxFrameBegin(statFrameStart.QuadPart, g_refreshPeriodQpc);
                 g_framePrepareTicks = g_frameStats ?
                     (ULONGLONG)(statFrameStart.QuadPart - statFetchEnd.QuadPart) : 0;
 
@@ -1880,7 +1978,13 @@ DwmComposeLoop(HANDLE hStopEvent)
                     memcpy(gpuDamage, damageParts, damagePartCount * sizeof(damageParts[0]));
                     gpuDamageCount = damagePartCount;
                 }
-                DwmGpuComposeScene(wins, hdr->Count,
+                DwmGpuComposeForLens(lens);
+                if (lens)
+                {
+                    drawn = g_lensWindows;
+                    drawnCount = DwmLensWindows(hdr, wins, drawn);
+                }
+                DwmGpuComposeScene(drawn, drawnCount,
                                    (const RECTL *)(g_buf + hdr->BlurRectArrayBase),
                                    hdr->BlurRectCount, g_originX, g_originY,
                                    redrawAll, DwmBlurRadius(), &gpuShadowMargins);
@@ -1895,13 +1999,32 @@ DwmComposeLoop(HANDLE hStopEvent)
                     TraceDrawStart = DptNow();
 
                 DwmStatThreadTime(&statDrawCpuStart);
+                if (gpuFrame && hdr->ThumbnailCount != 0)
+                {
+                    gpuFrame = DwmPrepareThumbnails(wins, hdr->Count, thumbnails, hdr->ThumbnailCount,
+                                                    redrawAll ? NULL : windowChanged, &gpuStale);
+                }
                 for (i = 0; gpuFrame && i < hdr->Count; i++)
+                {
+                    if (wins[i].PreviewStamp != 0)
+                    {
+                        gpuFrame = DwmPrepareIconic(wins[i].WindowHandle, DWM_PICTURE_PREVIEW, wins[i].ClientWidth,
+                                                    wins[i].ClientHeight, hdr->Preview.Width > 0 ? hdr->Preview.Stamp : 0,
+                                                    hdr->Preview.IconHandle);
+                    }
+                }
+                for (i = 0; gpuFrame && i < drawnCount; i++)
                 {
                     const BYTE *gpix = NULL;
 
-                    if (DwmGpuComposeNeedsSurfacePixels(&wins[i]))
+                    if (lens && (drawn[i].LayerFlags & DWM_WINDOW_PROTECTED))
                     {
-                        gpix = DwmGetSurfaceView(&wins[i]);
+                        gpuFrame = DwmGpuComposeProtected(&drawn[i], g_originX, g_originY);
+                        continue;
+                    }
+                    if (DwmGpuComposeNeedsSurfacePixels(&drawn[i]))
+                    {
+                        gpix = DwmGetSurfaceView(&drawn[i]);
                         if (gpix == NULL)
                         {
                             gpuStale = TRUE;
@@ -1909,43 +2032,61 @@ DwmComposeLoop(HANDLE hStopEvent)
                             break;
                         }
                     }
-                    DwmGpuComposePrepareWindow(&wins[i], i);
-                    if (wins[i].BlurRectBase > hdr->BlurRectCount ||
-                        wins[i].BlurRectCount > hdr->BlurRectCount - wins[i].BlurRectBase)
+                    DwmGpuComposePrepareWindow(&drawn[i], i);
+                    if (drawn[i].BlurRectBase > hdr->BlurRectCount ||
+                        drawn[i].BlurRectCount > hdr->BlurRectCount - drawn[i].BlurRectBase)
                     {
                         gpuFrame = FALSE;
                         break;
                     }
                     {
-                        const RECTL *blurRects = wins[i].BlurRectCount != 0 ?
-                            &((const RECTL *)(g_buf + hdr->BlurRectArrayBase))[wins[i].BlurRectBase] : NULL;
+                        const RECTL *blurRects = drawn[i].BlurRectCount != 0 ?
+                            &((const RECTL *)(g_buf + hdr->BlurRectArrayBase))[drawn[i].BlurRectBase] : NULL;
                         ULONG blurRadius = DwmBlurRadius();
 
-                        if (wins[i].AnimFlags != 0)
+                        if (drawn[i].AnimFlags != 0)
                         {
-                            if (!DwmComposeWindowShadow(g_W, g_H, &wins[i]) ||
-                                !DwmGpuComposeAnimatedWindow(&wins[i], gpix, g_originX, g_originY))
+                            if (!DwmComposeWindowShadow(g_W, g_H, &drawn[i]) ||
+                                !DwmGpuComposeAnimatedWindow(&drawn[i], gpix, g_originX, g_originY))
                             {
                                 gpuFrame = FALSE;
                             }
                         }
-                        else if (!DwmGpuComposeCaptureBackdrop(&wins[i], blurRects, g_originX, g_originY, blurRadius) ||
-                                 !DwmComposeWindowShadow(g_W, g_H, &wins[i]) ||
-                                 !DwmGpuComposeBlurWindow(&wins[i], blurRects, g_originX, g_originY, blurRadius) ||
-                                 !DwmGpuFrameOutline(&wins[i]) ||
-                                 !DwmGpuComposeWindow(&wins[i], gpix, g_originX, g_originY) ||
-                                 !DwmGpuComposeWindowExtendedButtons(&wins[i], g_originX, g_originY) ||
-                                 !DwmGpuComposeVisualTree(&wins[i], FALSE, g_originX, g_originY) ||
-                                 !DwmGpuComposeVisualTree(&wins[i], TRUE, g_originX, g_originY) ||
-                                 !DwmGpuComposeWindowChrome(&wins[i], g_originX, g_originY))
+                        else if (!DwmGpuComposeCaptureBackdrop(&drawn[i], blurRects, g_originX, g_originY, blurRadius) ||
+                                 !DwmComposeWindowShadow(g_W, g_H, &drawn[i]) ||
+                                 !DwmGpuComposeBlurWindow(&drawn[i], blurRects, g_originX, g_originY, blurRadius) ||
+                                 !DwmGpuFrameOutline(&drawn[i]) ||
+                                 !DwmGpuComposeWindow(&drawn[i], gpix, g_originX, g_originY) ||
+                                 !DwmGpuComposeWindowExtendedButtons(&drawn[i], g_originX, g_originY) ||
+                                 !DwmGpuComposeVisualTree(&drawn[i], FALSE, g_originX, g_originY) ||
+                                 !DwmGpuComposeVisualTree(&drawn[i], TRUE, g_originX, g_originY) ||
+                                 !DwmGpuComposeThumbnails(&drawn[i], g_originX, g_originY) ||
+                                 !DwmGpuComposePreview(&drawn[i], g_originX, g_originY) ||
+                                 !DwmGpuComposeWindowChrome(&drawn[i], g_originX, g_originY))
                         {
                             gpuFrame = FALSE;
                         }
                         else
                         {
-                            DwmGpuComposeCommitStableWindow(&wins[i]);
+                            DwmGpuComposeCommitStableWindow(&drawn[i]);
                         }
                     }
+                }
+
+                if (lens)
+                {
+                    RECT Part = {hdr->LensSource.left - g_originX, hdr->LensSource.top - g_originY,
+                                 hdr->LensSource.right - g_originX, hdr->LensSource.bottom - g_originY};
+
+                    /* A window that disappeared meanwhile gets another try */
+                    if (gpuFrame || !gpuStale)
+                        DwmGpuComposeReadLens(&Part, hdr->LensRequest, gpuFrame);
+                    DwmGpuComposeForLens(FALSE);
+                    DwmGpuComposeRetry();
+                    DwmVisualTreeAcknowledge(dcompBatchSeq);
+                    DptEnd(&g_DwmPresentTrace, FrameTrace, FALSE, 0);
+                    forceFull = TRUE;
+                    continue;
                 }
 
                 if (gpuFrame && (screenRead != 0 || (screenMirrorNeeded != 0 && !screenMirrorPrimed)))
@@ -1953,7 +2094,7 @@ DwmComposeLoop(HANDLE hStopEvent)
                     if (DwmGpuComposeMirror(hdcScreen, screenRead))
                         screenMirrorPrimed = TRUE;
                 }
-                if (gpuFrame && g_pointer.Composed && g_pointer.Valid)
+                if (gpuFrame && (g_pointer.Composed || g_magnified) && g_pointer.Valid)
                 {
                     RECT PointerRect = g_pointer.Rect;
 
@@ -2038,7 +2179,7 @@ DwmComposeLoop(HANDLE hStopEvent)
                         DwmLog("DWM: GPU output occluded; retaining composition until it is available\n");
                     gpuDeferred = TRUE;
                     gpuLastOutputCheck = GetTickCount();
-                    forceFull = TRUE;
+                    forceFull = screenMirrorNeeded != 0 && !screenMirrorPrimed;
                     NtUserCallOneParam(DWM_PRESENTED_OCCLUDED, DWM_ROUTINE_PRESENTED);
                     continue;
                 }

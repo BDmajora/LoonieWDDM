@@ -11,6 +11,7 @@
 #include "drivers/directx/dxgkrnl/submit_reservation_core.c"
 #include "drivers/directx/dxgkrnl/dma_core.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 VOID NTAPI InbvSetRestoreDisplayRoutine(PINBV_RESTORE_DISPLAY_ROUTINE Routine) { }
 

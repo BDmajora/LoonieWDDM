@@ -179,6 +179,43 @@ DwmGpuComposeVisualTree(const DWM_WIN *Window, BOOL Topmost,
     return DwmD3dVisualTree(Window, Topmost, OriginX, OriginY);
 }
 
+void
+DwmGpuComposeSetThumbnails(const DWM_THUMBNAIL *Thumbnails, ULONG Count)
+{
+    DwmD3dSetThumbnails(Thumbnails, Count);
+}
+
+BOOL
+DwmGpuComposeThumbnailPicture(const DWM_WIN *Window, const BYTE *Pixels, BOOL Changed)
+{
+    return DwmD3dIsActive() && DwmD3dThumbnailPicture(Window, Pixels, Changed);
+}
+
+BOOL
+DwmGpuComposeHasIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle)
+{
+    return DwmD3dIsActive() && DwmD3dHasIconicPicture(Window, Kind, Width, Height, Stamp, IconHandle);
+}
+
+BOOL
+DwmGpuComposeSetIconicPicture(ULONGLONG Window, ULONG Kind, LONG Width, LONG Height, ULONG Stamp, ULONGLONG IconHandle,
+                              const ULONG *Pixels, ULONG *Scratch)
+{
+    return DwmD3dIsActive() && DwmD3dSetIconicPicture(Window, Kind, Width, Height, Stamp, IconHandle, Pixels, Scratch);
+}
+
+BOOL
+DwmGpuComposePreview(const DWM_WIN *Window, LONG OriginX, LONG OriginY)
+{
+    return DwmD3dIsActive() && DwmD3dPreview(Window, OriginX, OriginY);
+}
+
+BOOL
+DwmGpuComposeThumbnails(const DWM_WIN *Window, LONG OriginX, LONG OriginY)
+{
+    return DwmD3dIsActive() && DwmD3dThumbnails(Window, OriginX, OriginY);
+}
+
 BOOL
 DwmGpuComposeBlurRect(const RECT *Rect, ULONG Radius)
 {
@@ -309,6 +346,40 @@ BOOL
 DwmGpuComposeMirror(HDC Screen, ULONG ReadRequest)
 {
     return DwmD3dMirrorCanvas(Screen, ReadRequest);
+}
+
+void
+DwmGpuComposeMagnify(const DWM_MAGNIFICATION *Magnification, LONG OriginX, LONG OriginY)
+{
+    DwmD3dMagnify(Magnification, OriginX, OriginY);
+}
+
+void
+DwmGpuComposeForLens(BOOL Lens)
+{
+    DwmD3dForLens(Lens);
+}
+
+BOOL
+DwmGpuComposeProtected(const DWM_WIN *Window, LONG OriginX, LONG OriginY)
+{
+    RECT Bounds = {Window->x - OriginX, Window->y - OriginY, Window->x - OriginX + Window->cx,
+                   Window->y - OriginY + Window->cy};
+
+    return DwmD3dDrawBlack(&Bounds);
+}
+
+void
+DwmGpuComposeReadLens(const RECT *Part, ULONGLONG Request, BOOL Drawn)
+{
+    DwmD3dReadLens(Part, Request, Drawn && DwmD3dIsActive());
+}
+
+/* Where the next frame draws the pointer, empty when it draws none */
+void
+DwmGpuComposePlacePointer(const RECT *Rect)
+{
+    DwmD3dPlacePointer(Rect);
 }
 
 BOOL

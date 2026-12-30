@@ -7,8 +7,11 @@
 
 #include "dxgi_private.h"
 #include "d3d11.h"
+#include <libernt/dwmframe.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
+
+DWORD_PTR NTAPI NtUserCallOneParam(DWORD_PTR Param, DWORD Routine);
 
 struct dxgi_output_duplication
 {
@@ -28,6 +31,7 @@ struct dxgi_output_duplication
     BOOL have_previous;
     ID3D11Texture2D *frame;
     BOOL frame_acquired;
+    BOOL lost;
     RECT dirty;
     UINT dirty_count;
     POINT pointer_position;
@@ -35,7 +39,45 @@ struct dxgi_output_duplication
     HCURSOR pointer_cursor;
     BOOL pointer_reported;
     BOOL shape_pending;
+    /* Named objects: they end with the process, whatever way it ends */
+    HANDLE process_slot;
+    HANDLE session_slot;
 };
+
+#define DXGI_DUPLICATIONS_PER_OUTPUT 4
+
+/* Returns FALSE if another duplication has the slot */
+static BOOL dxgi_output_duplication_take_slot(const WCHAR *display, const WCHAR *kind, DWORD number, HANDLE *slot)
+{
+    WCHAR name[64 + CCHDEVICENAME];
+
+    assert(!*slot);
+    swprintf(name, ARRAY_SIZE(name), L"Local\\LiberNTOutputDuplication.%ls.%ls.%lu", display, kind, number);
+    *slot = CreateEventW(NULL, TRUE, FALSE, name);
+    if (*slot && GetLastError() != ERROR_ALREADY_EXISTS)
+        return TRUE;
+    if (!*slot && GetLastError() != ERROR_ACCESS_DENIED)
+        return TRUE;
+    if (*slot)
+        CloseHandle(*slot);
+    *slot = NULL;
+    return FALSE;
+}
+
+/* A process duplicates an output once, a session four times */
+static HRESULT dxgi_output_duplication_take_slots(struct dxgi_output_duplication *duplication, const WCHAR *device)
+{
+    const WCHAR *display = wcsrchr(device, '\\');
+    DWORD i;
+
+    display = display ? display + 1 : device;
+    if (!dxgi_output_duplication_take_slot(display, L"process", GetCurrentProcessId(), &duplication->process_slot))
+        return E_INVALIDARG;
+    for (i = 0; i < DXGI_DUPLICATIONS_PER_OUTPUT; ++i)
+        if (dxgi_output_duplication_take_slot(display, L"session", i, &duplication->session_slot))
+            return S_OK;
+    return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+}
 
 static inline struct dxgi_output_duplication *impl_from_IDXGIOutputDuplication(IDXGIOutputDuplication *iface)
 {
@@ -91,6 +133,10 @@ static ULONG STDMETHODCALLTYPE dxgi_output_duplication_Release(IDXGIOutputDuplic
         free(duplication->previous);
         ID3D11Device_Release(duplication->device);
         IDXGIOutput_Release(duplication->output);
+        if (duplication->session_slot)
+            CloseHandle(duplication->session_slot);
+        if (duplication->process_slot)
+            CloseHandle(duplication->process_slot);
         dxgi_private_store_cleanup(&duplication->private_store);
         free(duplication);
     }
@@ -366,6 +412,11 @@ static BOOL dxgi_output_duplication_desktop_changed(struct dxgi_output_duplicati
     return !EqualRect(&desc.DesktopCoordinates, &duplication->desktop);
 }
 
+static BOOL dxgi_output_duplication_has_protected(struct dxgi_output_duplication *duplication)
+{
+    return (LONG)NtUserCallOneParam((DWORD_PTR)&duplication->desktop, DWM_ROUTINE_PROTECTED) >= 0;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_AcquireNextFrame(IDXGIOutputDuplication *iface,
         UINT timeout, DXGI_OUTDUPL_FRAME_INFO *frame_info, IDXGIResource **resource)
 {
@@ -387,8 +438,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_AcquireNextFrame(IDXGIO
     *resource = NULL;
     if (duplication->frame_acquired)
         return DXGI_ERROR_INVALID_CALL;
-    if (dxgi_output_duplication_desktop_changed(duplication))
+    if (duplication->lost || dxgi_desktop_hidden() || dxgi_output_duplication_desktop_changed(duplication))
+    {
+        duplication->lost = TRUE;
         return DXGI_ERROR_ACCESS_LOST;
+    }
 
     for (;;)
     {
@@ -396,6 +450,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_AcquireNextFrame(IDXGIO
         pointer_changed = dxgi_output_duplication_check_pointer(duplication);
         if (image_changed || pointer_changed)
             break;
+        if (dxgi_desktop_hidden())
+        {
+            duplication->lost = TRUE;
+            return DXGI_ERROR_ACCESS_LOST;
+        }
         elapsed = (DWORD)(GetTickCount64() - start);
         if (timeout != INFINITE && elapsed >= timeout)
             return DXGI_ERROR_WAIT_TIMEOUT;
@@ -443,6 +502,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_AcquireNextFrame(IDXGIO
         frame_info->LastMouseUpdateTime = now;
     frame_info->PointerPosition.Position = duplication->pointer_position;
     frame_info->PointerPosition.Visible = duplication->pointer_visible;
+    frame_info->ProtectedContentMaskedOut = dxgi_output_duplication_has_protected(duplication);
     frame_info->TotalMetadataBufferSize = duplication->dirty_count * sizeof(RECT);
     if (duplication->shape_pending)
         frame_info->PointerShapeBufferSize = dxgi_output_duplication_shape_size(duplication->pointer_cursor);
@@ -598,6 +658,7 @@ HRESULT dxgi_output_duplication_create(IDXGIOutput *output, IUnknown *device_unk
     BITMAPINFO bmi = {{0}};
     ID3D11Device *device;
     UINT width, height;
+    HRESULT hr;
     void *bits;
 
     if (!out)
@@ -615,6 +676,11 @@ HRESULT dxgi_output_duplication_create(IDXGIOutput *output, IUnknown *device_unk
         ID3D11Device_Release(device);
         return DXGI_ERROR_UNSUPPORTED;
     }
+    if (dxgi_desktop_hidden())
+    {
+        ID3D11Device_Release(device);
+        return E_ACCESSDENIED;
+    }
 
     if (!(duplication = calloc(1, sizeof(*duplication))))
     {
@@ -628,6 +694,11 @@ HRESULT dxgi_output_duplication_create(IDXGIOutput *output, IUnknown *device_unk
     IDXGIOutput_AddRef(output);
     duplication->device = device;
     duplication->desktop = output_desc.DesktopCoordinates;
+    if (FAILED(hr = dxgi_output_duplication_take_slots(duplication, output_desc.DeviceName)))
+    {
+        IDXGIOutputDuplication_Release(&duplication->IDXGIOutputDuplication_iface);
+        return hr;
+    }
 
     width = output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left;
     height = output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top;

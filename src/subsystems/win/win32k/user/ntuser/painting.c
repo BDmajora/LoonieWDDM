@@ -1349,6 +1349,7 @@ co_IntPrintWindow(
     BOOL Ret = FALSE;
     BOOL Redirected = FALSE;
     BOOL Layered;
+    BOOL Protected;
     USER_REFERENCE_ENTRY RootRef;
 
     ASSERT(UserIsEnteredExclusive());
@@ -1388,13 +1389,18 @@ co_IntPrintWindow(
     if (Redirected && Layered && !IntLayeredMergePrint(pwndRoot))
         ERR("The picture of layered window %p misses what it painted\n", UserHMGetHandle(pwndRoot));
 
-    if (!NtGdiPatBlt(hdcBlt, 0, 0, cx, cy, BLACKNESS))
+    Protected = pwndRoot != NULL && IntGetWindowDisplayAffinity(pwndRoot) != WDA_NONE;
+    if (Protected && !(nFlags & PW_RENDERFULLCONTENT) && pwndRoot->head.pti->ppi->peProcess != PsGetCurrentProcess())
+    {
+        /* Windows 11 reports success, but another process gets no pixel */
+        Ret = TRUE;
+    }
+    else if (!NtGdiPatBlt(hdcBlt, 0, 0, cx, cy, BLACKNESS))
     {
         Ret = FALSE;
     }
     /* FIXME: Windows 11 still sends WM_NCPAINT and WM_PAINT to a hidden window before leaving its area black */
-    else if (!IntIsWindowVisible(pwnd) ||
-             (pwndRoot != NULL && IntGetWindowDisplayAffinity(pwndRoot) != WDA_NONE))
+    else if (!IntIsWindowVisible(pwnd) || (Protected && (nFlags & PW_RENDERFULLCONTENT)))
     {
         Ret = TRUE;
     }

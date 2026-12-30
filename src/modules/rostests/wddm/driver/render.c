@@ -20,6 +20,15 @@ static ULONG64 VramAddress(ULONG64 Address)
     return TESTGPU_ADDRESS_VRAM | Offset;
 }
 
+static ULONG64 SegmentAddress(ULONG SegmentId, ULONG64 Address)
+{
+    if (SegmentId != TESTGPU_SEGMENT_APERTURE)
+        return VramAddress(Address);
+    ASSERT(Address >= TESTGPU_APERTURE_BASE);
+    ASSERT(Address - TESTGPU_APERTURE_BASE < TESTGPU_APERTURE_SIZE);
+    return TESTGPU_ADDRESS_APERTURE | (Address - TESTGPU_APERTURE_BASE);
+}
+
 NTSTATUS APIENTRY GpuCreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_CREATEDEVICE pCreateDevice)
 {
     PTESTGPU_TRACE_RECORD Record = TRACE2(CreateDevice, pCreateDevice->hDevice, pCreateDevice->Flags.Value);
@@ -31,6 +40,12 @@ NTSTATUS APIENTRY GpuCreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_CREAT
 NTSTATUS APIENTRY GpuDestroyDevice(IN_CONST_HANDLE hDevice)
 {
     return TraceDone(TRACE1(DestroyDevice, hDevice), STATUS_SUCCESS);
+}
+
+/* Windows 11 gives the physical addresses of DMA buffers without a segment even to a card that needs logical ones */
+static BOOLEAN BufferInAperture(VOID)
+{
+    return (DriverOptions & TESTGPU_OPTION_IOMMU) && (DriverOptions & TESTGPU_OPTION_GPU_MMU);
 }
 
 NTSTATUS APIENTRY GpuCreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKARG_CREATECONTEXT pCreateContext)
@@ -52,7 +67,7 @@ NTSTATUS APIENTRY GpuCreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKARG_CREAT
     pCreateContext->hContext = Context;
     RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
     pCreateContext->ContextInfo.DmaBufferSize = WDDMGPU_DMA_SIZE;
-    pCreateContext->ContextInfo.DmaBufferSegmentSet = Context->Virtual ? 1 << (TESTGPU_SEGMENT_APERTURE - 1) : 0;
+    pCreateContext->ContextInfo.DmaBufferSegmentSet = Context->Virtual || BufferInAperture() ? 1 << (TESTGPU_SEGMENT_APERTURE - 1) : 0;
     pCreateContext->ContextInfo.AllocationListSize = 256;
     pCreateContext->ContextInfo.PatchLocationListSize = 2 * WDDMGPU_DMA_SIZE / sizeof(TESTGPU_COMMAND);
     pCreateContext->ContextInfo.Caps.NoPatchingRequired = Context->Virtual;
@@ -212,6 +227,8 @@ NTSTATUS APIENTRY GpuCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_C
             Info->SupportedReadSegmentSet = 1 << (TESTGPU_SEGMENT_APERTURE - 1);
             Info->SupportedWriteSegmentSet = 1 << (TESTGPU_SEGMENT_APERTURE - 1);
         }
+        if (DriverOptions & TESTGPU_OPTION_APERTURE)
+            Info->FlagsWddm2.AccessedPhysically = 1;
         Info->pAllocationUsageHint = NULL;
         Info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     }
@@ -308,7 +325,7 @@ static VOID PrePatch(PVOID DmaBuffer, const D3DDDI_PATCHLOCATIONLIST *Patches, c
 
         if (Allocation->SegmentId != 0)
             *(UNALIGNED ULONG64 *)((PUCHAR)DmaBuffer + Patches->PatchOffset) =
-                VramAddress(Allocation->PhysicalAddress.QuadPart) + Patches->AllocationOffset;
+                SegmentAddress(Allocation->SegmentId, Allocation->PhysicalAddress.QuadPart) + Patches->AllocationOffset;
     }
 }
 
@@ -415,8 +432,7 @@ static VOID BuildRectangle(PWDDMGPU_CONTEXT Context, PTESTGPU_COMMAND Command, D
                                      SourceY * SourceSurface->Data.Pitch + SourceX * Pixel, Offset);
 }
 
-/* The rectangles of a turned copy are those of the desktop; the target keeps the shape of the monitor.
- * The tests turn one monitor at a time */
+/* The rectangles of a turned copy are those of the desktop; the target keeps the shape of the monitor */
 static VOID BuildTurnedRectangle(PWDDMGPU_CONTEXT Context, PTESTGPU_COMMAND Command, D3DDDI_PATCHLOCATIONLIST **Patches, ULONG Offset,
                                  PDXGKARG_PRESENT Present, const RECT *Target)
 {
@@ -542,7 +558,7 @@ NTSTATUS APIENTRY GpuPatch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PATCH pPa
         ASSERT(Patch->AllocationIndex < pPatch->AllocationListSize);
         ASSERT(Patch->PatchOffset <= pPatch->DmaBufferSize - sizeof(ULONG64));
         *(UNALIGNED ULONG64 *)((PUCHAR)pPatch->pDmaBuffer + Patch->PatchOffset) =
-            VramAddress(Allocation->PhysicalAddress.QuadPart) + Patch->AllocationOffset;
+            SegmentAddress(Allocation->SegmentId, Allocation->PhysicalAddress.QuadPart) + Patch->AllocationOffset;
     }
     return TraceDone(Record, STATUS_SUCCESS);
 }
@@ -559,7 +575,7 @@ NTSTATUS APIENTRY GpuSubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_S
     ASSERT(Node < TESTGPU_ENGINES);
     ASSERT(pSubmitCommand->DmaBufferSubmissionEndOffset >= pSubmitCommand->DmaBufferSubmissionStartOffset);
     if (pSubmitCommand->DmaBufferSegmentId != 0)
-        Address = VramAddress(Address);
+        Address = SegmentAddress(pSubmitCommand->DmaBufferSegmentId, Address);
     GpuSubmit(Device, Node, Address, 0, Length, pSubmitCommand->SubmissionFenceId);
     return TraceDone(Record, STATUS_SUCCESS);
 }
@@ -603,11 +619,11 @@ static BOOLEAN EmitPaging(PPAGING_CURSOR Cursor, ULONG Operation, ULONG64 Target
     return TRUE;
 }
 
-static ULONG64 TransferAddress(ULONG SegmentId, LARGE_INTEGER SegmentAddress, PMDL Mdl, ULONG64 Offset, ULONG TransferOffset,
+static ULONG64 TransferAddress(ULONG SegmentId, LARGE_INTEGER Base, PMDL Mdl, ULONG64 Offset, ULONG TransferOffset,
                                ULONG MdlOffset)
 {
     if (SegmentId != 0)
-        return VramAddress(SegmentAddress.QuadPart + TransferOffset + Offset);
+        return SegmentAddress(SegmentId, Base.QuadPart + TransferOffset + Offset);
     ASSERT(MdlOffset + (Offset >> PAGE_SHIFT) < ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Mdl), MmGetMdlByteCount(Mdl)));
     return ((ULONG64)MmGetMdlPfnArray(Mdl)[MdlOffset + (ULONG)(Offset >> PAGE_SHIFT)] << PAGE_SHIFT) + (Offset & (PAGE_SIZE - 1));
 }
@@ -653,7 +669,7 @@ NTSTATUS APIENTRY GpuBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_BUI
         case DXGK_OPERATION_FILL:
             Record = TRACE5(BuildPagingBuffer, pBuildPagingBuffer->Operation, Fill->FillSize, Fill->FillPattern,
                             Fill->Destination.SegmentId, Fill->Destination.SegmentAddress.QuadPart);
-            if (!EmitPaging(&Cursor, TESTGPU_CMD_FILL | TESTGPU_CMD_PHYSICAL, VramAddress(Fill->Destination.SegmentAddress.QuadPart), 0,
+            if (!EmitPaging(&Cursor, TESTGPU_CMD_FILL | TESTGPU_CMD_PHYSICAL, SegmentAddress(Fill->Destination.SegmentId, Fill->Destination.SegmentAddress.QuadPart), 0,
                             (ULONG)Fill->FillSize, Fill->FillPattern))
                 Status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
             break;
@@ -731,6 +747,42 @@ NTSTATUS APIENTRY GpuBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_BUI
             Record = TRACE4(BuildPagingBuffer, pBuildPagingBuffer->Operation, pBuildPagingBuffer->NotifyResidency.Resident,
                             pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentId,
                             pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentOffset);
+            break;
+
+        case DXGK_OPERATION_MAP_APERTURE_SEGMENT2:
+            Record = TRACE7(BuildPagingBuffer, pBuildPagingBuffer->Operation, pBuildPagingBuffer->MapApertureSegment2.SegmentId,
+                            pBuildPagingBuffer->MapApertureSegment2.OffsetInPages, pBuildPagingBuffer->MapApertureSegment2.NumberOfPages,
+                            pBuildPagingBuffer->MapApertureSegment2.Adl.Flags.Value,
+                            pBuildPagingBuffer->MapApertureSegment2.Adl.Flags.Contiguous ? pBuildPagingBuffer->MapApertureSegment2.Adl.BasePageNumber :
+                            pBuildPagingBuffer->MapApertureSegment2.Adl.Pages[pBuildPagingBuffer->MapApertureSegment2.AdlOffset],
+                            pBuildPagingBuffer->MapApertureSegment2.AdlOffset);
+            for (Index = 0; Index < pBuildPagingBuffer->MapApertureSegment2.NumberOfPages; Index++)
+            {
+                const DXGK_ADL *Adl = &pBuildPagingBuffer->MapApertureSegment2.Adl;
+                ULONG Page = pBuildPagingBuffer->MapApertureSegment2.AdlOffset + Index;
+
+                ASSERT(Page < Adl->PageCount);
+                GpuSetAperture((PWDDMGPU_DEVICE)hAdapter, pBuildPagingBuffer->MapApertureSegment2.OffsetInPages + Index,
+                               (ULONG64)(Adl->Flags.Contiguous ? Adl->BasePageNumber + Page : Adl->Pages[Page]) << PAGE_SHIFT);
+            }
+            break;
+
+        case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+            Record = TRACE4(BuildPagingBuffer, pBuildPagingBuffer->Operation, pBuildPagingBuffer->MapApertureSegment.SegmentId,
+                            pBuildPagingBuffer->MapApertureSegment.OffsetInPages, pBuildPagingBuffer->MapApertureSegment.NumberOfPages);
+            for (Index = 0; Index < pBuildPagingBuffer->MapApertureSegment.NumberOfPages; Index++)
+            {
+                GpuSetAperture((PWDDMGPU_DEVICE)hAdapter, pBuildPagingBuffer->MapApertureSegment.OffsetInPages + Index,
+                               (ULONG64)MmGetMdlPfnArray(pBuildPagingBuffer->MapApertureSegment.pMdl)
+                                   [pBuildPagingBuffer->MapApertureSegment.MdlOffset + Index] << PAGE_SHIFT);
+            }
+            break;
+
+        case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+            Record = TRACE4(BuildPagingBuffer, pBuildPagingBuffer->Operation, pBuildPagingBuffer->UnmapApertureSegment.SegmentId,
+                            pBuildPagingBuffer->UnmapApertureSegment.OffsetInPages, pBuildPagingBuffer->UnmapApertureSegment.NumberOfPages);
+            for (Index = 0; Index < pBuildPagingBuffer->UnmapApertureSegment.NumberOfPages; Index++)
+                GpuSetAperture((PWDDMGPU_DEVICE)hAdapter, pBuildPagingBuffer->UnmapApertureSegment.OffsetInPages + Index, 0);
             break;
 
         default:

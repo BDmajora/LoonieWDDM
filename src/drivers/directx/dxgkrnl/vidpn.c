@@ -863,7 +863,7 @@ DxgkpSourceOwnerStateIsEmpty(
 
     for (Index = 0; Index < DXGKP_MAX_SOURCES; ++Index)
     {
-        if (Owners[Index].OwnerDevice != NULL || Owners[Index].EmulatedDevice != NULL)
+        if (Owners[Index].OwnerDevice != NULL || Owners[Index].EmulatedDevice != NULL || Owners[Index].GammaDevice != NULL)
             return FALSE;
     }
 
@@ -915,7 +915,8 @@ DxgkpLendSource(
     PDXGKP_VIDPN_SOURCE_OWNER Owner;
     PDXGKRNL_ADAPTER Adapter = NULL;
     PDXGKRNL_DEVICE Device = NULL;
-    BOOLEAN Lend = Packet->Action == RXGK_LENDSOURCE_LEND;
+    BOOLEAN Gamma = Packet->Action == RXGK_LENDSOURCE_SHOW_GAMMA;
+    BOOLEAN Lend = Gamma || Packet->Action == RXGK_LENDSOURCE_LEND;
     BOOLEAN Ended;
     LUID AdapterLuid;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -937,8 +938,8 @@ DxgkpLendSource(
             goto Cleanup;
         }
         /* TODO: on an output in HDR the driver has to be told the white level of the frames */
-        if (DxgkVidPnSourceTurn(Adapter, Packet->VidPnSourceId) != 0 ||
-            DxgkAdvancedColorSourceActive(Adapter, Packet->VidPnSourceId))
+        if (!Gamma && (DxgkVidPnSourceTurn(Adapter, Packet->VidPnSourceId) != 0 ||
+                       DxgkAdvancedColorSourceActive(Adapter, Packet->VidPnSourceId)))
         {
             Status = STATUS_NOT_SUPPORTED;
             goto Cleanup;
@@ -974,7 +975,7 @@ DxgkpLendSource(
     {
         State = DxgkpFindSourceOwnerAdapterLocked(Adapter);
         Owner = State != NULL ? &State->Owners[Packet->VidPnSourceId] : NULL;
-        if (Owner != NULL && (Owner->EmulatedDevice != NULL || (Owner->OwnerDevice != NULL && !Owner->Lent)))
+        if (!Gamma && Owner != NULL && (Owner->EmulatedDevice != NULL || (Owner->OwnerDevice != NULL && !Owner->Lent)))
             Status = STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE;
         else
         {
@@ -985,16 +986,24 @@ DxgkpLendSource(
                 InsertTailList(&g_SourceOwnerAdapterList, &State->Entry);
                 Owner = &State->Owners[Packet->VidPnSourceId];
             }
-            Owner->OwnerDevice = Device;
-            Owner->OwnerType = D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE;
-            Owner->OwnerFlags = 0;
-            Owner->NeedsMode = FALSE;
-            Owner->Lent = TRUE;
+            if (Gamma)
+                Owner->GammaDevice = Device;
+            else
+            {
+                Owner->OwnerDevice = Device;
+                Owner->OwnerType = D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE;
+                Owner->OwnerFlags = 0;
+                Owner->NeedsMode = FALSE;
+                Owner->Lent = TRUE;
+            }
         }
     }
     ExReleaseFastMutex(&g_SourceOwnerMutex);
     ExReleaseResourceLite(&g_SourceProgrammingResource);
     KeLeaveCriticalRegion();
+
+    if (Gamma && NT_SUCCESS(Status))
+        DxgkGammaOwnersChanged(Adapter, 1UL << Packet->VidPnSourceId);
 
 Cleanup:
     if (NewState != NULL)
@@ -1004,6 +1013,25 @@ Cleanup:
     if (Device != NULL)
         DxgkDereferenceDevice(Device);
     return Status;
+}
+
+/* The compositor counts as a shared owner of the sources that nobody else owns */
+static NTSTATUS
+DxgkpAskCompositorForSource(
+    _In_ const DXGKP_VIDPN_SOURCE_OWNER *Current,
+    _In_ PDXGKRNL_DEVICE Device,
+    _In_ D3DKMT_VIDPNSOURCEOWNER_TYPE RequestedType)
+{
+    ASSERT(Device != NULL);
+    if (RequestedType == D3DKMT_VIDPNSOURCEOWNER_UNOWNED || (Current->OwnerDevice != NULL && !Current->Lent))
+        return STATUS_SUCCESS;
+    if (RequestedType == D3DKMT_VIDPNSOURCEOWNER_SHARED)
+        return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE;
+    if (Current->EmulatedDevice == NULL)
+        return STATUS_SUCCESS;
+    if (Current->EmulatedDevice != Device)
+        return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE;
+    return RequestedType == D3DKMT_VIDPNSOURCEOWNER_EMULATED ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 static NTSTATUS
@@ -1144,6 +1172,24 @@ DxgkVidPnQuerySourceOwner(
     return Device;
 }
 
+PDXGKRNL_DEVICE
+DxgkVidPnQueryGammaDevice(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
+{
+    PDXGKP_SOURCE_OWNER_ADAPTER_STATE State;
+    PDXGKRNL_DEVICE Device;
+
+    PAGED_CODE();
+    ASSERT(SourceId < DXGKP_MAX_SOURCES);
+    DxgkpEnsureSourceOwnerMutex();
+    ExAcquireFastMutex(&g_SourceOwnerMutex);
+    State = DxgkpFindSourceOwnerAdapterLocked(Adapter);
+    Device = State != NULL ? State->Owners[SourceId].GammaDevice : NULL;
+    ExReleaseFastMutex(&g_SourceOwnerMutex);
+    return Device;
+}
+
 static VOID
 DxgkpRetireLostSources(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -1161,7 +1207,6 @@ DxgkpRetireLostSources(
     }
 }
 
-/* Marks the sources of Sources that Device owns exclusively and returns them */
 static ULONG
 DxgkpRequireMode(
     _In_ PDXGKRNL_DEVICE Device,
@@ -1188,7 +1233,6 @@ DxgkpRequireMode(
     return Owned;
 }
 
-/* Device is about to destroy primaries of Sources */
 VOID
 DxgkVidPnLosePrimaries(
     _In_ PDXGKRNL_DEVICE Device,
@@ -1252,8 +1296,13 @@ DxgkpCleanupDeviceOwners(
     {
         for (Index = 0; Index < DXGKP_MAX_SOURCES; ++Index)
         {
-            if (State->Owners[Index].EmulatedDevice == Device || State->Owners[Index].OwnerDevice == Device)
+            if (State->Owners[Index].EmulatedDevice == Device || State->Owners[Index].OwnerDevice == Device ||
+                State->Owners[Index].GammaDevice == Device)
+            {
                 Changed |= 1UL << Index;
+            }
+            if (State->Owners[Index].GammaDevice == Device)
+                State->Owners[Index].GammaDevice = NULL;
             if (State->Owners[Index].EmulatedDevice == Device)
                 State->Owners[Index].EmulatedDevice = NULL;
             if (State->Owners[Index].OwnerDevice == Device)
@@ -1299,6 +1348,51 @@ DxgkVidPnCleanupDeviceOwners(
     DxgkpCleanupDeviceOwners(Device, FALSE);
 }
 
+/* The compositor gets its source back from an application that owns it exclusively, as if that had released all it has */
+NTSTATUS
+DxgkpTakeSource(
+    _In_ CONST RXGK_LENDSOURCE_PACKET *Packet)
+{
+    PDXGKP_COMPOSITOR_SOURCE_OWNER Compositor;
+    PDXGKP_SOURCE_OWNER_ADAPTER_STATE State;
+    PDXGKP_VIDPN_SOURCE_OWNER Owner;
+    PDXGKRNL_DEVICE Device = NULL;
+    PLIST_ENTRY Entry;
+    LUID AdapterLuid;
+
+    PAGED_CODE();
+    ASSERT(Packet->Action == RXGK_LENDSOURCE_TAKE);
+    ASSERT(Packet->VidPnSourceId < DXGKP_MAX_SOURCES);
+    ASSERT(Packet->Generation != 0);
+    AdapterLuid.LowPart = Packet->AdapterLuidLowPart;
+    AdapterLuid.HighPart = Packet->AdapterLuidHighPart;
+    DxgkpEnsureSourceOwnerMutex();
+    ExAcquireFastMutex(&g_SourceOwnerMutex);
+    Compositor = DxgkpFindCompositorSourceOwnerLocked(&AdapterLuid, Packet->VidPnSourceId);
+    if (Compositor != NULL && Compositor->Generation == Packet->Generation)
+    {
+        for (Entry = g_SourceOwnerAdapterList.Flink; Entry != &g_SourceOwnerAdapterList; Entry = Entry->Flink)
+        {
+            State = CONTAINING_RECORD(Entry, DXGKP_SOURCE_OWNER_ADAPTER_STATE, Entry);
+            if (!RtlEqualLuid(&State->Adapter->AdapterLuid, &AdapterLuid))
+                continue;
+            Owner = &State->Owners[Packet->VidPnSourceId];
+            if (Owner->OwnerDevice != NULL && !Owner->Lent && DxgkpIsExclusiveOwnerType(Owner->OwnerType) &&
+                Owner->OwnerDevice->OwnerProcess != Compositor->Process && DxgkReferenceDevice(Owner->OwnerDevice))
+            {
+                Device = Owner->OwnerDevice;
+            }
+            break;
+        }
+    }
+    ExReleaseFastMutex(&g_SourceOwnerMutex);
+    if (Device == NULL)
+        return STATUS_NOT_FOUND;
+    DxgkpCleanupDeviceOwners(Device, FALSE);
+    DxgkDereferenceDevice(Device);
+    return STATUS_SUCCESS;
+}
+
 /* A device that is being destroyed gives its sources back itself */
 static PDXGKRNL_DEVICE
 DxgkpReferenceProcessOwner(
@@ -1320,6 +1414,9 @@ DxgkpReferenceProcessOwner(
             if (Owner != NULL && Owner->OwnerProcess == Process && DxgkReferenceDevice(Owner))
                 Device = Owner;
             Owner = State->Owners[Index].EmulatedDevice;
+            if (Device == NULL && Owner != NULL && Owner->OwnerProcess == Process && DxgkReferenceDevice(Owner))
+                Device = Owner;
+            Owner = State->Owners[Index].GammaDevice;
             if (Device == NULL && Owner != NULL && Owner->OwnerProcess == Process && DxgkReferenceDevice(Owner))
                 Device = Owner;
         }
@@ -1380,6 +1477,8 @@ DxgkVidPnReleaseProcessOwners(
         {
             if (State->Owners[Index].EmulatedDevice != NULL && State->Owners[Index].EmulatedDevice->OwnerProcess == Process)
                 State->Owners[Index].EmulatedDevice = NULL;
+            if (State->Owners[Index].GammaDevice != NULL && State->Owners[Index].GammaDevice->OwnerProcess == Process)
+                State->Owners[Index].GammaDevice = NULL;
             if (State->Owners[Index].OwnerDevice != NULL && State->Owners[Index].OwnerDevice->OwnerProcess == Process)
                 DxgkpClearSourceOwner(&State->Owners[Index]);
         }
@@ -3898,7 +3997,6 @@ DxgkpIsWithinLimits(
     return Rate->Numerator < 62ULL * Rate->Denominator || LineRate <= Limits->RangeLimits.MaxHSyncFreq.Numerator;
 }
 
-/* Whether Windows 11 shows a mode with this timing to applications that do not ask for the raw modes */
 static BOOLEAN
 DxgkpMonitorTakesTiming(
     _In_ CONST DXGKP_MONITOR_SOURCE_MODESET *MonitorSet,
@@ -4520,13 +4618,6 @@ DxgkpNotifyActivePathChanged(
     }
 }
 
-/*
- * DxgkpUpdateMonitorLinkInfo
- *
- * Asks the miniport once for each arrival what a monitor and its link can do:
- * wide and high colour, variable refresh and the like.  PASSIVE_LEVEL, inside
- * a KMD transaction.
- */
 static BOOLEAN
 DxgkpDescribedPanelLink(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -4547,6 +4638,7 @@ DxgkpDescribedPanelLink(
     return FALSE;
 }
 
+/* Asked once for each arrival, at PASSIVE_LEVEL inside a KMD transaction. */
 static VOID
 DxgkpUpdateMonitorLinkInfo(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -8528,7 +8620,6 @@ DxgkpEnsureSharedPrimaryLocked(
                                               DxgkpDesktopSurfaceFormat(Adapter, VidPnSourceId), FALSE);
 }
 
-/* The primary that the first commit of the desktop source names, NULL when it cannot be made yet */
 HANDLE
 DxgkpGetFirstSharedPrimaryLocked(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -9267,7 +9358,6 @@ DxgkpSourcePrimaryFits(
     return Primary->AllocationHandle != NULL && Primary->Width == Width && Primary->Height == Height && Primary->Format == Format;
 }
 
-/* The driver describes a primary for the source, or a staging surface for none */
 static NTSTATUS
 DxgkpCreateSourceSurface(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -9369,7 +9459,6 @@ DxgkpCreateSourceSurface(
     return Status;
 }
 
-/* Afterwards the source has a primary of this size, the one it shows or the next one */
 static NTSTATUS
 DxgkpPrepareSourcePrimaryLocked(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -9449,7 +9538,6 @@ DxgkpEnsureCompositorSurfacesLocked(
     return STATUS_SUCCESS;
 }
 
-/* The primary a commit of this format names, NULL when the source has none */
 HANDLE
 DxgkpGetCommittedSourcePrimaryLocked(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -11387,7 +11475,6 @@ DxgkpKeepPinnedTimings(
     ASSERT(VidPn->NumPaths <= DXGKP_MAX_PATHS);
     for (Index = 0; Index < VidPn->NumPaths; Index++)
     {
-        /* The further monitors of a clone keep their refresh rates too */
         Changes = !Changed && VidPn->Paths[Index].VidPnSourceId == ChangedSourceId;
         Changed |= Changes;
         Timing = !Changes ? DxgkVidPnFindPinnedTiming(VidPn, VidPn->Paths[Index].VidPnTargetId) : NULL;
@@ -12029,6 +12116,12 @@ DxgkpSetVidPnSourceOwnerWithFlagsAndAccessMode(
     {
         for (i = 0; i < pSetVidPnSourceOwner->VidPnSourceCount; ++i)
         {
+            if (DxgkpFindCompositorSourceOwnerLocked(&Adapter->AdapterLuid, SourceIds[i]) != NULL)
+            {
+                Status = DxgkpAskCompositorForSource(&StagedOwners[SourceIds[i]], Device, Types[i]);
+                if (!NT_SUCCESS(Status))
+                    goto Unlock;
+            }
             Status = DxgkpApplySourceOwnerOperation(StagedOwners, Device, SourceIds[i], Types[i], OwnerFlags);
             if (!NT_SUCCESS(Status))
                 goto Unlock;

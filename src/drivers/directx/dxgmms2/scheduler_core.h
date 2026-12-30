@@ -36,13 +36,13 @@ typedef struct _DXGMMS2_SCHED_PACKET
     BOOLEAN    Claimed;         /* a dispatch claim is outstanding */
     BOOLEAN    Ready;
     BOOLEAN    FenceBound;
-    BOOLEAN    Finished;        /* its hardware queue reached its progress fence */
+    BOOLEAN    Finished;
 } DXGMMS2_SCHED_PACKET, *PDXGMMS2_SCHED_PACKET;
 
 typedef struct _DXGMMS2_SCHED_ENGINE
 {
     LIST_ENTRY RunQueue;
-    LIST_ENTRY PreemptedList;   /* preempted packets that wait for a new fence */
+    LIST_ENTRY PreemptedList;
     ULONG      PendingPacketCount;
     ULONG      ReservedPacketCount;
     ULONG      State;

@@ -814,8 +814,7 @@ DxgkReferenceDevice(
     return TRUE;
 }
 
-/* The system paging device serves until its own teardown waits for its references, long after a stopping adapter
- * refuses new ones. The caller owns the KMD transaction, which that teardown needs before it frees the device. */
+/* The paging device outlives a stopping adapter; its teardown needs the KMD transaction that the caller owns. */
 PDXGKRNL_DEVICE
 DxgkReferencePagingSystemDevice(
     _In_ PDXGKRNL_ADAPTER Adapter)
@@ -2159,6 +2158,9 @@ DxgkCreatePagingSystemContext(
             goto CreationFailed;
         }
         RtlZeroMemory(Adapter->HwQueueMemory, DxgkHwQueueMemorySize(Adapter));
+        Status = DxgkRemapMemory(Adapter, Adapter->HwQueueMemory, DxgkHwQueueMemorySize(Adapter));
+        if (!NT_SUCCESS(Status))
+            goto CreationFailed;
     }
     Status = DxgkPagingInitializeAperturePool(Adapter);
     if (!NT_SUCCESS(Status))
@@ -2261,7 +2263,10 @@ DxgkDestroyPagingSystemContext(
         }
         Context->hMiniportContext = NULL;
         if (Adapter->HwQueueMemory != NULL)
+        {
+            DxgkRemapRelease(Adapter->HwQueueMemory);
             MmFreeContiguousMemory(Adapter->HwQueueMemory);
+        }
         Adapter->HwQueueMemory = NULL;
         Adapter->HwQueueMemoryGpuVa = 0;
         Adapter->PagingSystemContext = NULL;

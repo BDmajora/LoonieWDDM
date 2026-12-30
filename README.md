@@ -9,7 +9,7 @@ It is the companion of [LoonieDX](https://github.com/BDmajora/LoonieDX), which h
 | **Status** | Source snapshot. It does not build alone; it needs a LiberNT-style SDK and build system |
 | **Driver versions** | Drivers from WDDM 1.x to 3.2 start. **This is not a complete WDDM 3.2**: see [what is missing](docs/status.md) |
 | **Tested on** | An emulated card in virtual machines, with the same test program on Windows 11 and LiberNT. **Not yet on real graphics cards** |
-| **Based on** | LiberNT, [base commits](patches/libernt-base.txt) plus uncommitted work, 28 December 2026 |
+| **Based on** | LiberNT, [base commits](patches/libernt-base.txt) plus uncommitted work, 29 December 2026 |
 | **Report** | [Technical report (PDF)](report/looniewddm-report.pdf) |
 
 ## What is included
@@ -18,6 +18,7 @@ It is the companion of [LoonieDX](https://github.com/BDmajora/LoonieDX), which h
 |---|---|---|
 | Graphics kernel | `dxgkrnl.sys`: adapters, modes, memory, presents, flips, synchronisation | [`dxgkrnl`](src/drivers/directx/dxgkrnl) |
 | Scheduler and memory manager | `dxgmms2.sys`: order of GPU work, eviction | [`dxgmms2`](src/drivers/directx/dxgmms2) |
+| PCI Express | Resizable BAR and settings that a card loses in D3 | [`pci`](src/drivers/bus/pci) |
 | Desktop connection | `win32k`'s bridge to the graphics kernel, display drivers, mode changes | [`win32k`](src/subsystems/win/win32k) and [a patch](patches/graphics.patch) |
 | Compositor | `dwm.exe`: HDR, clones, direct output for borderless games | [`dwm`](src/base/system/dwm) |
 | **Virtual devices** | An emulated PCI graphics card, its kernel driver and its Direct3D driver | [`wddm`](src/modules/rostests/wddm) |
@@ -50,10 +51,10 @@ The C host tests compile the real kernel files, so they need a configured LiberN
 scripts/run-c-host-tests.sh ~/libernt/output-Clang-amd64-debug /tmp/wddm-host-tests
 ```
 
-Refresh the snapshot from a LiberNT checkout. This replaces `src/` and `patches/` and only reads the checkout:
+Refresh the snapshot from a LiberNT checkout. This replaces `src/` and `patches/` and does not change the checkout's files:
 
 ```bash
-scripts/sync-from-libernt.sh /path/to/LiberNT
+scripts/sync-from-libernt.sh /path/to/LiberNT <commit or tree the patches start from>
 ```
 
 To run the emulated card in a virtual machine, see [Testing](docs/testing.md).

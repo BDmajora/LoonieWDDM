@@ -11,6 +11,7 @@
 #include "drivers/directx/dxgkrnl/submit_reservation_core.c"
 #include "drivers/directx/dxgkrnl/d3dkmt.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 
 static DXGKRNL_SHARED_RESOURCE_OBJECT Shared[3];
 static ULONG SharedCount;

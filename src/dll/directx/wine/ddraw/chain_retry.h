@@ -12,7 +12,6 @@ class DDrawChainRetry
 public:
     static const unsigned LongestPause = 64;
 
-    /* Asked once for each picture */
     bool MayTry()
     {
         if (!m_left) return true;

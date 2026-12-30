@@ -16,7 +16,6 @@ static ULONG ModeCounts[DISPLAY_COUNT];
 static VIDEO_MODE_INFORMATION DriverModes[DISPLAY_COUNT];
 static BOOL Lost[DISPLAY_COUNT], Removed[DISPLAY_COUNT], SourceOn[DISPLAY_COUNT], FailSwitch;
 static BOOL CancelRemovalAfterRead;
-/* The first ClonedDisplays devices belong to one adapter that shows a source on several outputs */
 static ULONG ClonedDisplays, CloneOf[DISPLAY_COUNT], ShownRates[DISPLAY_COUNT];
 static PDEVOBJ Pdevs[DISPLAY_COUNT], GlobalPdev;
 static union { MDEVOBJ Mdev; UCHAR Space[sizeof(MDEVOBJ) + DISPLAY_COUNT * sizeof(MDEVDISPLAY)]; } Desktop;

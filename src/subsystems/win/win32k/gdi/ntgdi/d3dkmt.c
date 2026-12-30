@@ -430,6 +430,12 @@ WddmBridgeInitCallbacks(
  */
 static REACTOS_WIN32K_DXGKRNL_INTERFACE DxgAdapterCallbacks = {0};
 
+BOOLEAN
+WddmBridgeDesktopHidden(VOID)
+{
+    return !!IntIsDesktopHidden();
+}
+
 static NTSTATUS
 D3dkmtValidateWddmThunk(
     _In_opt_ const VOID *Argument)
@@ -874,7 +880,6 @@ NtGdiDdDDICheckMonitorPowerState(_In_ const D3DKMT_CHECKMONITORPOWERSTATE* unnam
     D3DKMT_CALL_CALLBACK(RxgkIntPfnCheckMonitorPowerState, unnamedParam1);
 }
 
-/* The display device whose monitor holds all of a visible window, frame included */
 static BOOLEAN
 D3dkmtDeviceHoldingWindow(
     _In_ PWND pWnd,

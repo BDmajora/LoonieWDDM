@@ -71,7 +71,7 @@ static const WCHAR border_color_propW[] = L"LiberNT.Dwm.BorderColor";
 static const WCHAR caption_color_propW[] = L"LiberNT.Dwm.CaptionColor";
 static const WCHAR text_color_propW[] = L"LiberNT.Dwm.TextColor";
 static const WCHAR system_backdrop_propW[] = L"LiberNT.Dwm.SystemBackdropType";
-static const WCHAR mica_effect_propW[] = L"LiberNT.Dwm.MicaEffect";
+static const WCHAR client_alpha_propW[] = DWM_PROP_CLIENT_ALPHA;
 
 static BOOL (WINAPI *dwm_theme_defwndproc)(HWND, UINT, WPARAM, LPARAM, LRESULT *);
 static VOID (WINAPI *dwm_theme_frame_changed)(HWND);
@@ -237,7 +237,7 @@ dwm_get_attribute_property(DWORD attribute)
         case DWMWA_CAPTION_COLOR: return caption_color_propW;
         case DWMWA_TEXT_COLOR: return text_color_propW;
         case DWMWA_SYSTEMBACKDROP_TYPE: return system_backdrop_propW;
-        case 39: return mica_effect_propW;
+        case DWMWA_REDIRECTIONBITMAP_ALPHA: return client_alpha_propW;
         default: return NULL;
     }
 }
@@ -295,6 +295,24 @@ dwm_set_cloak(HWND hwnd, DWORD value)
 }
 
 static HRESULT
+dwm_change_property(HWND hwnd, const WCHAR *property, ULONG_PTR value)
+{
+    const BOOL same = (ULONG_PTR)GetPropW(hwnd, property) == value;
+
+    SetLastError(ERROR_SUCCESS);
+    if (value == 0)
+        RemovePropW(hwnd, property);
+    else if (!SetPropW(hwnd, property, (HANDLE)value) && GetLastError() != ERROR_ACCESS_DENIED)
+        return HRESULT_FROM_WIN32(GetLastError());
+    /* A window of a process with a higher integrity level is as good as none */
+    if (GetLastError() == ERROR_ACCESS_DENIED)
+        return E_HANDLE;
+    if (!same)
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    return S_OK;
+}
+
+static HRESULT
 dwm_set_dword_attribute(HWND hwnd, DWORD attribute, DWORD value)
 {
     const WCHAR *property = dwm_get_attribute_property(attribute);
@@ -310,7 +328,7 @@ dwm_set_dword_attribute(HWND hwnd, DWORD attribute, DWORD value)
         }
         else if (value == DWMWA_COLOR_NONE)
         {
-            if (attribute != DWMWA_BORDER_COLOR)
+            if (attribute == DWMWA_TEXT_COLOR)
                 return E_INVALIDARG;
             encoded = DWMWA_COLOR_NONE;
         }
@@ -322,29 +340,8 @@ dwm_set_dword_attribute(HWND hwnd, DWORD attribute, DWORD value)
         {
             return E_INVALIDARG;
         }
-        if ((ULONG_PTR)GetPropW(hwnd, property) == encoded)
-            return S_OK;
-        if (encoded == 0)
-            RemovePropW(hwnd, property);
-        else if (!SetPropW(hwnd, property, (HANDLE)encoded))
-            return HRESULT_FROM_WIN32(GetLastError());
-        RedrawWindow(hwnd, NULL, NULL,
-                     RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-        return S_OK;
     }
-    if ((DWORD)(ULONG_PTR)GetPropW(hwnd, property) == value)
-        return S_OK;
-    if (value == 0)
-    {
-        RemovePropW(hwnd, property);
-    }
-    else if (!SetPropW(hwnd, property, (HANDLE)(ULONG_PTR)value))
-    {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    RedrawWindow(hwnd, NULL, NULL,
-                 RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-    return S_OK;
+    return dwm_change_property(hwnd, property, encoded);
 }
 
 
@@ -522,26 +519,10 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
 #endif
 }
 
-/**********************************************************************
- *           DwmGetColorizationColor      (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetColorizationColor(DWORD *colorization, BOOL *opaque_blend)
+static BOOL
+dwm_owns_window(HWND hwnd)
 {
-    FIXME("(%p, %p) stub\n", colorization, opaque_blend);
-
-    return E_NOTIMPL;
-}
-
-/**********************************************************************
- *        DwmInvalidateIconicBitmaps      (DWMAPI.@)
- */
-HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
-{
-    static BOOL once;
-
-    if (!once++) FIXME("(%p) stub\n", hwnd);
-
-    return E_NOTIMPL;
+    return IsWindow(hwnd) && hwnd != GetDesktopWindow() && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD);
 }
 
 /**********************************************************************
@@ -549,20 +530,24 @@ HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
  */
 HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attribute, DWORD size)
 {
-    static BOOL once;
     DWORD value;
 
     TRACE("(%p, %lx, %p, %lx)\n", hwnd, attributenum, attribute, size);
 
-    /* Native rejects the buffer before it contacts the window manager. */
     if (!attribute || size < sizeof(value))
         return E_INVALIDARG;
-    if (!IsWindow(hwnd))
-        return E_HANDLE;
-
     value = *(const DWORD *)attribute;
+
     switch (attributenum)
     {
+        case DWMWA_NCRENDERING_ENABLED:
+        case DWMWA_CLOAKED:
+            return dwm_owns_window(hwnd) ? E_INVALIDARG : E_HANDLE;
+
+        case DWMWA_CAPTION_BUTTON_BOUNDS:
+        case DWMWA_EXTENDED_FRAME_BOUNDS:
+            return size < sizeof(RECT) ? E_NOT_SUFFICIENT_BUFFER : E_INVALIDARG;
+
         case DWMWA_NCRENDERING_POLICY:
         case DWMWA_TRANSITIONS_FORCEDISABLED:
         case DWMWA_ALLOW_NCPAINT:
@@ -571,40 +556,45 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
         case DWMWA_HAS_ICONIC_BITMAP:
         case DWMWA_DISALLOW_PEEK:
         case DWMWA_EXCLUDED_FROM_PEEK:
-        case DWMWA_FREEZE_REPRESENTATION:
+        case DWMWA_CLOAK:
+        case DWMWA_WINDOW_CORNER_PREFERENCE:
+        case DWMWA_SYSTEMBACKDROP_TYPE:
+        case DWMWA_REDIRECTIONBITMAP_ALPHA:
+            break;
+
         case DWMWA_PASSIVE_UPDATE_MODE:
         case 19:
         case DWMWA_USE_IMMERSIVE_DARK_MODE:
-        case DWMWA_WINDOW_CORNER_PREFERENCE:
+            value = value != 0;
+            break;
+
+        case DWMWA_USE_HOSTBACKDROPBRUSH:
         case DWMWA_BORDER_COLOR:
         case DWMWA_CAPTION_COLOR:
         case DWMWA_TEXT_COLOR:
-        case DWMWA_SYSTEMBACKDROP_TYPE:
-        case 39:
-            return dwm_set_dword_attribute(hwnd, attributenum, value);
-
-        case DWMWA_CLOAK:
-            return dwm_set_cloak(hwnd, value);
-
-        case DWMWA_USE_HOSTBACKDROPBRUSH:
-            /* Native's special path requires the exact DWORD shape. */
             if (size != sizeof(value))
                 return E_INVALIDARG;
-            return dwm_set_dword_attribute(hwnd, attributenum, value);
+            break;
 
-        case DWMWA_NCRENDERING_ENABLED:
-        case DWMWA_CAPTION_BUTTON_BOUNDS:
-        case DWMWA_EXTENDED_FRAME_BOUNDS:
-        case DWMWA_CLOAKED:
-        case DWMWA_VISIBLE_FRAME_BORDER_THICKNESS:
-            return E_INVALIDARG;
+        case DWMWA_BORDER_MARGINS:
+            if (size < 2 * sizeof(value))
+                return E_NOT_SUFFICIENT_BUFFER;
+            break;
 
         default:
-            break;
+            return E_INVALIDARG;
     }
 
-    if (!once++) FIXME("attribute %lu is not implemented\n", attributenum);
-    return E_INVALIDARG;
+    if (!dwm_owns_window(hwnd))
+        return E_HANDLE;
+    if (attributenum == DWMWA_WINDOW_CORNER_PREFERENCE && value > 4)
+        return E_INVALIDARG;
+    /* TODO: border margins; what the eight bytes name is not known, only zero is accepted */
+    if (attributenum == DWMWA_BORDER_MARGINS)
+        return value == 0 && ((const DWORD *)attribute)[1] == 0 ? S_OK : E_INVALIDARG;
+    if (attributenum == DWMWA_CLOAK)
+        return dwm_set_cloak(hwnd, value);
+    return dwm_set_dword_attribute(hwnd, attributenum, value);
 }
 
 /**********************************************************************
@@ -642,14 +632,48 @@ HRESULT WINAPI DwmGetUnmetTabRequirements(
     return S_OK;
 }
 
+HRESULT dwm_thumbnail_request(DWM_THUMBNAIL_REQUEST *Request, ULONG Action)
+{
+    NTSTATUS Status;
+
+    Request->StructSize = sizeof(*Request);
+    Request->Action = Action;
+    Status = (NTSTATUS)(LONG)NtUserCallOneParam((DWORD_PTR)Request, DWM_ROUTINE_THUMBNAIL);
+    if (NT_SUCCESS(Status))
+        return S_OK;
+    if (Status == STATUS_DEVICE_NOT_READY)
+        return DWM_E_COMPOSITIONDISABLED;
+    return Status == STATUS_NO_MEMORY ? E_OUTOFMEMORY : E_INVALIDARG;
+}
+
+static HRESULT dwm_thumbnail_call(DWM_THUMBNAIL_REQUEST *Request, ULONG Action, HTHUMBNAIL Thumbnail,
+                                  const DWM_THUMBNAIL_PROPERTIES *Properties)
+{
+    if ((ULONG_PTR)Thumbnail > MAXULONG)
+        return E_INVALIDARG;
+    RtlZeroMemory(Request, sizeof(*Request));
+    Request->Id = (ULONG)(ULONG_PTR)Thumbnail;
+    if (Properties != NULL)
+    {
+        Request->Properties = Properties->dwFlags;
+        RtlCopyMemory(&Request->Destination, &Properties->rcDestination, sizeof(Request->Destination));
+        RtlCopyMemory(&Request->SourceRect, &Properties->rcSource, sizeof(Request->SourceRect));
+        Request->Opacity = Properties->opacity;
+        Request->Visible = Properties->fVisible;
+        Request->ClientOnly = Properties->fSourceClientAreaOnly;
+    }
+    return dwm_thumbnail_request(Request, Action);
+}
+
 /**********************************************************************
  *           DwmUnregisterThumbnail         (DWMAPI.@)
  */
 HRESULT WINAPI DwmUnregisterThumbnail(HTHUMBNAIL thumbnail)
 {
-    FIXME("(%p) stub\n", thumbnail);
+    DWM_THUMBNAIL_REQUEST Request;
 
-    return E_NOTIMPL;
+    TRACE("%p\n", thumbnail);
+    return dwm_thumbnail_call(&Request, DWM_THUMBNAIL_UNREGISTER, thumbnail, NULL);
 }
 
 /**********************************************************************
@@ -657,13 +681,19 @@ HRESULT WINAPI DwmUnregisterThumbnail(HTHUMBNAIL thumbnail)
  */
 HRESULT WINAPI DwmQueryThumbnailSourceSize(HTHUMBNAIL thumbnail, SIZE *size)
 {
-    FIXME("(%p, %p) stub\n", thumbnail, size);
+    DWM_THUMBNAIL_REQUEST Request;
+    HRESULT hr;
 
+    TRACE("%p %p\n", thumbnail, size);
     if (size == NULL)
         return E_INVALIDARG;
-    size->cx = 0;
-    size->cy = 0;
-    return E_INVALIDARG;
+    hr = dwm_thumbnail_call(&Request, DWM_THUMBNAIL_QUERY_SIZE, thumbnail, NULL);
+    if (hr == S_OK)
+    {
+        size->cx = Request.Width;
+        size->cy = Request.Height;
+    }
+    return hr;
 }
 
 /**********************************************************************
@@ -761,8 +791,45 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
     /* Native performs this common shape check before attribute dispatch. */
     if (!pv_attribute || size < sizeof(DWORD))
         return E_INVALIDARG;
-    if (!IsWindow(hwnd))
-        return E_HANDLE;
+
+    switch (attribute)
+    {
+        case DWMWA_NCRENDERING_ENABLED:
+        case DWMWA_CAPTION_BUTTON_BOUNDS:
+        case DWMWA_EXTENDED_FRAME_BOUNDS:
+        case DWMWA_FREEZE_REPRESENTATION:
+        case DWMWA_PASSIVE_UPDATE_MODE:
+        case 19:
+        case DWMWA_USE_IMMERSIVE_DARK_MODE:
+        case DWMWA_WINDOW_CORNER_PREFERENCE:
+        case DWMWA_SYSTEMBACKDROP_TYPE:
+        case DWMWA_REDIRECTIONBITMAP_ALPHA:
+            if (!dwm_owns_window(hwnd))
+                return E_HANDLE;
+            break;
+
+        case DWMWA_VISIBLE_FRAME_BORDER_THICKNESS:
+            if (size != sizeof(DWORD))
+                return E_INVALIDARG;
+            /* fall through */
+        case DWMWA_NCRENDERING_POLICY:
+        case DWMWA_TRANSITIONS_FORCEDISABLED:
+        case DWMWA_ALLOW_NCPAINT:
+        case DWMWA_NONCLIENT_RTL_LAYOUT:
+        case DWMWA_FORCE_ICONIC_REPRESENTATION:
+        case DWMWA_HAS_ICONIC_BITMAP:
+        case DWMWA_DISALLOW_PEEK:
+        case DWMWA_EXCLUDED_FROM_PEEK:
+        case DWMWA_CLOAK:
+        case DWMWA_CLOAKED:
+        case DWMWA_BORDER_MARGINS:
+            if (!IsWindow(hwnd))
+                return E_HANDLE;
+            break;
+
+        default:
+            return E_INVALIDARG;
+    }
 
     switch (attribute) {
     case DWMWA_NCRENDERING_ENABLED:
@@ -772,25 +839,12 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
         hr = DwmIsCompositionEnabled(enabled);
         break;
     }
-    case DWMWA_NCRENDERING_POLICY:
-    case DWMWA_TRANSITIONS_FORCEDISABLED:
-    case DWMWA_ALLOW_NCPAINT:
-    case DWMWA_NONCLIENT_RTL_LAYOUT:
-    case DWMWA_FORCE_ICONIC_REPRESENTATION:
-    case DWMWA_HAS_ICONIC_BITMAP:
-    case DWMWA_DISALLOW_PEEK:
-    case DWMWA_EXCLUDED_FROM_PEEK:
     case DWMWA_FREEZE_REPRESENTATION:
     case DWMWA_PASSIVE_UPDATE_MODE:
-    case DWMWA_USE_HOSTBACKDROPBRUSH:
     case 19:
     case DWMWA_USE_IMMERSIVE_DARK_MODE:
     case DWMWA_WINDOW_CORNER_PREFERENCE:
-    case DWMWA_BORDER_COLOR:
-    case DWMWA_CAPTION_COLOR:
-    case DWMWA_TEXT_COLOR:
     case DWMWA_SYSTEMBACKDROP_TYPE:
-    case 39:
     {
         DWORD *value = (DWORD *)pv_attribute;
 
@@ -805,9 +859,6 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
 
         if (size < sizeof(*rect))
             return E_NOT_SUFFICIENT_BUFFER;
-        if (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)
-            return E_HANDLE;
-
         /* DWM frame bounds are always in physical coords */
         context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
         if (GetWindowRect(hwnd, rect))
@@ -891,25 +942,11 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
     }
     case DWMWA_VISIBLE_FRAME_BORDER_THICKNESS:
     {
-        DWORD *thickness = (DWORD *)pv_attribute;
-        DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
-        DWORD ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-
-        if (style & WS_THICKFRAME)
-            *thickness = GetSystemMetrics(SM_CXSIZEFRAME) +
-                         GetSystemMetrics(SM_CXPADDEDBORDER);
-        else if ((style & (WS_DLGFRAME | WS_BORDER)) == WS_DLGFRAME ||
-                 (ex_style & WS_EX_DLGMODALFRAME))
-            *thickness = GetSystemMetrics(SM_CXFIXEDFRAME);
-        else if (style & WS_BORDER)
-            *thickness = GetSystemMetrics(SM_CXBORDER);
-        else
-            *thickness = 0;
+        *(DWORD *)pv_attribute = max(1, GetDpiForWindow(hwnd) / USER_DEFAULT_SCREEN_DPI);
         hr = S_OK;
         break;
     }
     default:
-        FIXME("attribute %ld not implemented.\n", attribute);
         hr = E_INVALIDARG;
         break;
     }
@@ -922,9 +959,17 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
  */
 HRESULT WINAPI DwmRegisterThumbnail(HWND dest, HWND src, PHTHUMBNAIL thumbnail_id)
 {
-    FIXME("(%p %p %p) stub\n", dest, src, thumbnail_id);
+    DWM_THUMBNAIL_REQUEST Request;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p %p %p\n", dest, src, thumbnail_id);
+    RtlZeroMemory(&Request, sizeof(Request));
+    Request.Dest = (ULONGLONG)(ULONG_PTR)dest;
+    Request.Source = (ULONGLONG)(ULONG_PTR)src;
+    hr = dwm_thumbnail_request(&Request, DWM_THUMBNAIL_REGISTER);
+    if (hr == S_OK)
+        *thumbnail_id = (HTHUMBNAIL)(ULONG_PTR)Request.Id;
+    return hr;
 }
 
 /**********************************************************************
@@ -969,8 +1014,12 @@ HRESULT WINAPI DwmSetDxFrameDuration(HWND hwnd, INT refreshes)
  */
 HRESULT WINAPI DwmUpdateThumbnailProperties(HTHUMBNAIL thumbnail, const DWM_THUMBNAIL_PROPERTIES *props)
 {
-    FIXME("(%p, %p) stub\n", thumbnail, props);
-    return E_NOTIMPL;
+    DWM_THUMBNAIL_REQUEST Request;
+
+    TRACE("%p %p\n", thumbnail, props);
+    if (props == NULL)
+        return E_INVALIDARG;
+    return dwm_thumbnail_call(&Request, DWM_THUMBNAIL_UPDATE, thumbnail, props);
 }
 
 /**********************************************************************
@@ -981,33 +1030,6 @@ HRESULT WINAPI DwmSetPresentParameters(HWND hwnd, DWM_PRESENT_PARAMETERS *params
     FIXME("(%p %p) stub\n", hwnd, params);
     return E_NOTIMPL;
 };
-
-/**********************************************************************
- *           DwmSetIconicLivePreviewBitmap         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetIconicLivePreviewBitmap(HWND hwnd, HBITMAP hbmp, POINT *pos, DWORD flags)
-{
-    FIXME("(%p %p %p %lx) stub\n", hwnd, hbmp, pos, flags);
-    return S_OK;
-};
-
-/**********************************************************************
- *           DwmSetIconicThumbnail         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetIconicThumbnail(HWND hwnd, HBITMAP hbmp, DWORD flags)
-{
-    FIXME("(%p %p %lx) stub\n", hwnd, hbmp, flags);
-    return S_OK;
-};
-
-/**********************************************************************
- *           DwmpGetColorizationParameters         (DWMAPI.@)
- */
-HRESULT WINAPI DwmpGetColorizationParameters(void *params)
-{
-    FIXME("(%p) stub\n", params);
-    return E_NOTIMPL;
-}
 
 /**********************************************************************
  *           DwmShowContact         (DWMAPI.@)
@@ -1025,10 +1047,10 @@ HRESULT WINAPI DwmRenderGesture(enum GESTURE_TYPE gesture, UINT contact_count,
                                 const DWORD *pointer_ids,
                                 const POINT *points)
 {
-    if (pointer_ids == NULL || points == NULL ||
-        contact_count < 1 || contact_count > 2 ||
-        (contact_count == 2 && gesture != GT_TOUCH_PRESSANDTAP) ||
-        (contact_count == 1 && gesture == GT_TOUCH_PRESSANDTAP))
+    static const UINT contacts[] = {1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 2};
+
+    if (pointer_ids == NULL || points == NULL || contact_count == 0 ||
+        (UINT)gesture >= ARRAY_SIZE(contacts) || contact_count != contacts[gesture])
     {
         return E_INVALIDARG;
     }
@@ -1056,7 +1078,7 @@ HRESULT WINAPI DwmTransitionOwnedWindow(
 {
     UNREFERENCED_PARAMETER(target);
 
-    if (!IsWindow(hwnd))
+    if (!IsWindow(hwnd) || GetWindow(hwnd, GW_OWNER) == NULL)
         return E_INVALIDARG;
     RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
     return S_OK;

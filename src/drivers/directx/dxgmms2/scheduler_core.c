@@ -355,7 +355,6 @@ Dxgmms2SchedCoreMarkReady(
     return STATUS_NOT_FOUND;
 }
 
-/* Exchanges the places of two unbound packets; each place keeps its fence. */
 static VOID
 Dxgmms2SchedCoreSwapPlaces(
     _Inout_ PDXGMMS2_SCHED_PACKET Earlier,
@@ -383,14 +382,7 @@ Dxgmms2SchedCoreSwapPlaces(
     }
 }
 
-/*
- * Dxgmms2SchedCoreRenewFence
- *
- * Returns the first preempted packet of a context to the queue. FenceId joins
- * the queue's reservations, which are handed out again so that the packet
- * precedes everything its context submitted after it. Packets with a fixed
- * fence keep it and belong to no context.
- */
+/* The reserved fences are handed out again so that the packet precedes what its context submitted after it. */
 NTSTATUS
 Dxgmms2SchedCoreRenewFence(
     _Inout_ PDXGMMS2_SCHED_CORE Core,
@@ -458,7 +450,6 @@ Dxgmms2SchedCoreRenewFence(
     return STATUS_SUCCESS;
 }
 
-/* The hardware queue is full of work below the priority of a packet that could start now. */
 NTSTATUS
 Dxgmms2SchedCoreUseHardwareQueues(
     _Inout_ PDXGMMS2_SCHED_CORE Core,

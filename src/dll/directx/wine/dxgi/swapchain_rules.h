@@ -244,6 +244,16 @@ public:
     }
 };
 
+/* Another desktop, such as the secure one, is shown instead of the desktop of the window */
+static inline bool DxgiDesktopHidden(HWND window)
+{
+    HDESK desktop = GetThreadDesktop(GetWindowThreadProcessId(window, NULL));
+    BOOL input = TRUE;
+
+    if (!desktop) desktop = GetThreadDesktop(GetCurrentThreadId());
+    return desktop && GetUserObjectInformationW(desktop, UOI_IO, &input, sizeof(input), NULL) && !input;
+}
+
 /* The owner serializes the calls. */
 static inline void DxgiWaitVBlanks(HWND window, UINT count)
 {
@@ -346,11 +356,12 @@ class DxgiFrameStatistics
 
         assert(device);
         state.hDevice = device;
-        state.StateType = D3DKMT_DEVICESTATE_PRESENT;
-        state.PresentState.VidPnSourceId = source;
+        /* The other statistics belong to the last present of the device, which presents nothing */
+        state.StateType = D3DKMT_DEVICESTATE_PRESENT_DWM;
+        state.PresentStateDWM.VidPnSourceId = source;
         if (D3DKMTGetDeviceState(&state) < 0) return;
-        *refreshes = state.PresentState.PresentStats.SyncRefreshCount;
-        *vblank = state.PresentState.PresentStats.SyncQPCTime.QuadPart;
+        *refreshes = state.PresentStateDWM.PresentStatsDWM.SyncRefreshCount;
+        *vblank = state.PresentStateDWM.PresentStatsDWM.SyncQPCTime.QuadPart;
     }
 
     /* A refresh count belongs to the display that reported it. */
@@ -476,4 +487,3 @@ static inline HRESULT DxgiCheckPresentDuration(UINT *smaller, UINT *larger)
     *smaller = *larger = 0;
     return S_OK;
 }
-

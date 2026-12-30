@@ -153,7 +153,6 @@ static double LinearChannel(ULONG Value)
     return 3 * (Channel <= 0.04045 ? Channel / 12.92 : pow((Channel + 0.055) / 1.055, 2.4));
 }
 
-/* Until the middle of the second monitor has the color of the window that covers it */
 static void WaitForPixel(const GPU *Gpu, HWND Window, const COLORREF *Wanted, BOOL Hdr, const char *Name)
 {
     ULONG Low, High, LastLow = 0, LastHigh = 0;
@@ -184,14 +183,12 @@ static void WaitForPixel(const GPU *Gpu, HWND Window, const COLORREF *Wanted, BO
     ok(Reached, "%s: the monitor has another color\n", Name);
 }
 
-/* The driver gets one mode set with the color space and depth of the link, and then frames in linear colors */
 static void CheckDriver(const GPU *Gpu, HWND Window, LONG64 First, BOOL Hdr, const char *Name)
 {
     const TESTGPU_TRACE_RECORD *Record;
     ULONG Index, Timings = 0, Space = MAXDWORD, Wire = 0;
     CALLS Calls;
 
-    /* The record after a flip has the colors of its first plane */
     for (Index = 0;; Index++)
     {
         InvalidateRect(Window, NULL, TRUE);
@@ -233,10 +230,7 @@ static void CheckDriver(const GPU *Gpu, HWND Window, LONG64 First, BOOL Hdr, con
     FreeCalls(&Calls);
 }
 
-/*
- * The driver learns the colors of a new monitor before it is asked about the link. A driver of WDDM 2.5 or later hears
- * the colors of every active monitor again after each mode set; Windows 11 repeats itself there.
- */
+/* From WDDM 2.5 on Windows 11 repeats the colors of every active monitor after each mode set */
 static void CheckArrival(const GPU *Gpu, LONG64 First, BOOL Pq, const char *Name)
 {
     BOOL Again = Gpu->DriverVersion >= KMT_DRIVERVERSION_WDDM_2_5;
@@ -422,8 +416,7 @@ START_TEST(panel)
     GpuClose(&Gpu);
 }
 
-/* What the monitor gets of the desktop with HDR on and off, for a compositor that draws in software:
- * the Direct3D driver of the test GPU has no shaders. Windows 11 refuses HDR (ERROR_GEN_FAILURE) without that driver */
+/* Windows 11 refuses HDR (ERROR_GEN_FAILURE) without the Direct3D driver of the test GPU, which has no shaders */
 START_TEST(whitelevel)
 {
     static const COLORREF Colors[] = {RGB(255, 255, 255), RGB(20, 40, 60), RGB(255, 128, 1)};

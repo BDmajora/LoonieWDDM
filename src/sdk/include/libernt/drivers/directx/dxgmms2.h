@@ -411,9 +411,7 @@ typedef PVOID DXGMMS2_SCHEDULER_HANDLE;
  * may retain it; claims and retirement records carry the final identity. */
 #define DXGMMS2_SCHEDULER_ADMIT_UNBOUND_FENCE         0x00000020UL
 #define DXGMMS2_SCHEDULER_ADMIT_NO_TIMEOUT            0x00000040UL
-/* An unbound packet that gets a new fence from RenewPacketFence each time a
- * preemption returns it. The caller builds the fence into the commands only
- * after a claim. */
+/* RenewPacketFence gives it a new fence after a preemption; the commands get the fence only after a claim. */
 #define DXGMMS2_SCHEDULER_ADMIT_RENEW_FENCE           0x00000080UL
 #define DXGMMS2_SCHEDULER_ADMIT_VALID_MASK            0x000000FFUL
 

@@ -1,6 +1,6 @@
 # Status
 
-State on 28 December 2026, for the build called wddm92.
+State on 29 December 2026. The rows of the first table without a date are from the build of 28 December, called wddm92.
 
 ## In short
 
@@ -14,6 +14,8 @@ State on 28 December 2026, for the build called wddm92.
 |---|---|
 | Emulated card, full set | 37 tests, 0 failures, no failed assertion |
 | Emulated card, power and memory rounds | 46 test runs in 10 starts of the machine, 0 failures |
+| Emulated card on PCI Express, 29 December | Resizable BAR, MSI-X, power components, loss of settings in D3, remapping: 0 failures |
+| Host tests of graphics kernel, win32k and PCI, 29 December | 165 programs, 0 failed |
 | Kernel-mode tests of the graphics kernel | 61 programs, 0 failed |
 | C host tests of the graphics kernel | 129 programs, 0 failed |
 | Python host tests in this repository | 23 programs, 0 failed |
@@ -38,6 +40,10 @@ State on 28 December 2026, for the build called wddm92.
 | Clones with display-only drivers | Missing |
 | Dependent engines with hardware scheduling | Not reset together |
 | Suspending contexts around mode changes | Not done. Drivers are allowed to go without it |
+| Idle card | Engines and memory lose power. The whole card is never sent to D3 while a system runs |
+| Remapping (IOMMU) | Works per card. No fault reports, identity ranges or interrupt remapping |
+| Resizable BAR of the boot card | Grows only when its address can stay |
+| Power states of engines (`SetPowerPState`) | Never requested |
 | Hardware flip queue | One flip at a time, as Windows did in every test |
 
 ## Not proven
@@ -46,6 +52,7 @@ State on 28 December 2026, for the build called wddm92.
 - **G-Sync, FreeSync and Adaptive-Sync.** Tearing flips reach the driver, but no such monitor or driver was tested.
 - **Full-screen speed of Plants vs. Zombies and Peggle** on a real card. Look at `C:\ddraw.log`.
 - **HDR colours by eye.** Only the values are tested.
+- **Resizable BAR, D3 and remapping on real boards.** Firmware and chipsets add rules that the emulator lacks.
 - **System sleep.**
 - **arm64 and i386 systems.** Both build. Only amd64 was run, with 32-bit and 64-bit programs.
 
@@ -74,6 +81,8 @@ The Direct3D ones belong to LoonieDX, those of the compositor to the Desktop Win
 - A flip whose refresh never comes is copied to the screen after two seconds. Windows resets the card.
 - `CancelPresents` and `SharedPrimaryUnLockNotification` follow the answers of another Windows 11 build.
 - A flip with `RestrictVidPnSource` is accepted.
+- A driver that refuses the questions about power components starts without power management. Windows does not start it.
+- All PCI Express controls are restored after D3, not only the payload size.
 
 ## Unexplained
 

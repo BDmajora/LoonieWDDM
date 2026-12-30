@@ -3,10 +3,12 @@ add_executable(wddmgpu_test EXCLUDE_FROM_ALL
     borderless.c
     client.c
     colors.c
+    components.c
     display.c
     engine.c
     gpu.c
     memory.c
+    remapping.c
     restart.c
     start.c
     taskbars.c

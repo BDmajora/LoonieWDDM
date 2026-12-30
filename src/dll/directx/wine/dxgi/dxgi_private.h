@@ -43,6 +43,7 @@ struct wined3d_texture;
 #include "wine/winedxgi.h"
 #ifdef __LIBERNT__
 #include "libernt/dxgi_dcomp.h"
+HRESULT dxgi_swapchain_bind_composition_surface(IDXGISwapChain1 *swapchain, HANDLE handle);
 #endif
 
 enum dxgi_frame_latency
@@ -164,6 +165,9 @@ struct dxgi_display_watch
     LONG started;
     LONG known;
     LONG state;
+    HANDLE desktop_thread;
+    HANDLE desktop_ready;
+    DWORD desktop_thread_id;
 };
 
 void dxgi_status_list_init(struct dxgi_status_list *list);
@@ -172,6 +176,7 @@ void dxgi_status_list_notify(struct dxgi_status_list *list);
 HRESULT dxgi_status_list_add_event(struct dxgi_status_list *list, HANDLE event, BOOL notify, DWORD *cookie);
 HRESULT dxgi_status_list_add_window(struct dxgi_status_list *list, HWND window, UINT message, DWORD *cookie);
 BOOL dxgi_status_list_remove(struct dxgi_status_list *list, DWORD cookie);
+BOOL dxgi_desktop_hidden(void);
 HRESULT dxgi_status_watch_adapters(struct dxgi_status_list *list, void **watch);
 HRESULT dxgi_status_watch_display(struct dxgi_status_list *list, struct dxgi_display_watch *watch);
 void dxgi_status_stop(void *adapters, struct dxgi_display_watch *display);
@@ -244,6 +249,7 @@ struct dxgi_output_gamma
     UINT kmt_adapter;
     UINT kmt_device;
     UINT source_id;
+    LUID adapter_luid;
 };
 
 struct dxgi_output
@@ -254,6 +260,7 @@ struct dxgi_output
     WCHAR device_name[CCHDEVICENAME];
     LONG owned;
     UINT owner_device;
+    HWND owner_window;
     struct dxgi_output_gamma *gamma;
     DXGI_OUTPUT_DESC attached_desc;
 #else
@@ -377,7 +384,8 @@ BOOL dxgi_wddm_display_is_detached(const WCHAR *device_name);
 BOOL dxgi_wddm_display_is_primary(const WCHAR *device_name);
 HRESULT dxgi_wait_wddm_vblank(const WCHAR *device_name);
 BOOL dxgi_wddm_gamma_supported(const WCHAR *device_name);
-HRESULT dxgi_set_wddm_gamma(const WCHAR *device_name, struct dxgi_output_gamma *gamma, UINT owner_device);
+HRESULT dxgi_set_wddm_gamma(const WCHAR *device_name, struct dxgi_output_gamma *gamma, UINT owner_device,
+        HWND owner_window);
 void dxgi_reset_wddm_gamma(struct dxgi_output_gamma *gamma);
 void dxgi_get_wddm_output_color(const WCHAR *device_name, DXGI_OUTPUT_DESC1 *desc);
 #endif

@@ -12,6 +12,8 @@
 #include <powrprof.h>
 #include <ntddvdeo.h>
 
+WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
+
 DEFINE_GUID(GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
 
 struct dxgi_status_entry
@@ -194,6 +196,49 @@ static ULONG CALLBACK dxgi_display_power_changed(void *context, ULONG type, void
     return ERROR_SUCCESS;
 }
 
+/* The desktop of the calling thread is not the one that is shown */
+BOOL dxgi_desktop_hidden(void)
+{
+    BOOL input = TRUE;
+
+    return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO, &input, sizeof(input), NULL) && !input;
+}
+
+static void CALLBACK dxgi_desktop_switched(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object, LONG child,
+        DWORD thread, DWORD time)
+{
+    PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0);
+}
+
+static DWORD CALLBACK dxgi_desktop_watch_thread(void *context)
+{
+    struct dxgi_display_watch *watch = context;
+    HWINEVENTHOOK hook;
+    MSG message;
+
+    PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    hook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, NULL, dxgi_desktop_switched, 0, 0,
+            WINEVENT_OUTOFCONTEXT);
+    SetEvent(watch->desktop_ready);
+    while (GetMessageW(&message, NULL, 0, 0) > 0)
+    {
+        if (!message.hwnd && message.message == WM_APP)
+            dxgi_status_list_notify(watch->list);
+    }
+    if (hook)
+        UnhookWinEvent(hook);
+    return 0;
+}
+
+static void dxgi_status_watch_desktop(struct dxgi_display_watch *watch)
+{
+    assert(!watch->desktop_thread);
+    if (!(watch->desktop_ready = CreateEventW(NULL, TRUE, FALSE, NULL)))
+        return;
+    if ((watch->desktop_thread = CreateThread(NULL, 0, dxgi_desktop_watch_thread, watch, 0, &watch->desktop_thread_id)))
+        WaitForSingleObject(watch->desktop_ready, INFINITE);
+}
+
 HRESULT dxgi_status_watch_display(struct dxgi_status_list *list, struct dxgi_display_watch *watch)
 {
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS parameters;
@@ -204,11 +249,12 @@ HRESULT dxgi_status_watch_display(struct dxgi_status_list *list, struct dxgi_dis
     watch->list = list;
     watch->state = -1;
     watch->known = FALSE;
+    dxgi_status_watch_desktop(watch);
     parameters.Callback = dxgi_display_power_changed;
     parameters.Context = watch;
     if (PowerSettingRegisterNotification(&GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, &parameters, &handle))
     {
-        InterlockedExchange(&watch->started, FALSE);
+        WARN("The state of the display is unknown.\n");
         return E_FAIL;
     }
     watch->handle = handle;
@@ -223,4 +269,13 @@ void dxgi_status_stop(void *adapters, struct dxgi_display_watch *display)
     if (display->handle)
         PowerSettingUnregisterNotification(display->handle);
     display->handle = NULL;
+    if (display->desktop_thread)
+    {
+        PostThreadMessageW(display->desktop_thread_id, WM_QUIT, 0, 0);
+        WaitForSingleObject(display->desktop_thread, INFINITE);
+        CloseHandle(display->desktop_thread);
+    }
+    if (display->desktop_ready)
+        CloseHandle(display->desktop_ready);
+    display->desktop_thread = display->desktop_ready = NULL;
 }

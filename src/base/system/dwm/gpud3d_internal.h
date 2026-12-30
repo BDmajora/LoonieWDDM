@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <libernt/dwmframe.h>
+#include "visualtree.h"
 
 struct DwmGpuTexture
 {
@@ -49,6 +50,9 @@ struct DwmGpuConstants
     FLOAT Presentation[4]; /* quarter turns, unscaled, client size in source sizes */
     FLOAT ColorSpace[4];   /* black level, 1 / range or 0, transfer function, BT.2020 */
     FLOAT OutputColor[4];  /* white of the HDR output in units of 80 cd/m2, or 0 */
+    FLOAT VisualPart[4];   /* where in the visual the quad starts */
+    FLOAT VisualSides[4];  /* 1 for each of left, top, right, bottom that is a border of the content */
+    FLOAT VisualEdge[4];   /* what a soft border adds to the quad in x and y, depth per pixel of z */
 };
 
 enum DwmGpuShader
@@ -73,6 +77,14 @@ enum DwmGpuShader
     DwmShaderPictureLayer,
     DwmShaderBackdropPlain,
     DwmShaderScreen,
+    DwmShaderThumbnail,
+    /* gpueffectshader.h; made when a visual first has a filter effect */
+    DwmShaderEffectBlur,
+    DwmShaderEffectColor,
+    DwmShaderEffectPair,
+    DwmShaderEffectAffine,
+    DwmShaderEffectNoise,
+    DwmShaderMagnify,
     DwmShaderCount
 };
 
@@ -114,6 +126,11 @@ BOOL DwmGpuInternalDraw(DwmGpuTexture &Target, DwmGpuShader Program, const RECT 
                         BOOL Blend = FALSE, BOOL Premultiplied = FALSE,
                         ID3D11ShaderResourceView *Aux = NULL,
                         ID3D11BlendState *BlendOverride = NULL);
+/* Ends the innermost layer and trades its texture for Image; without Image it only ends the layer */
+BOOL DwmGpuInternalTakeLayer(DwmGpuTexture *Image, RECT *Bounds);
+/* Draws the left top part of Image over Bounds in the innermost layer or the canvas */
+BOOL DwmGpuInternalShowPicture(DwmGpuTexture &Image, const RECT &Bounds, const DWM_VISUAL_CLIP_STACK *Clips,
+                               const RECT &Scissor, FLOAT Opacity, FLOAT Z, ULONG Options);
 BOOL DwmGpuInternalFilterCapture(const RECT &Bounds, ULONG Radius, const RECT *Shown, DwmGpuBlurResult *Out);
 BOOL DwmBackdropRenderSolidBands(DwmGpuTexture &Canvas,
                                  LONGLONG Left, LONGLONG Top,

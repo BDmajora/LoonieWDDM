@@ -51,7 +51,7 @@ void SwitchDevice(DEVINST Device, BOOL Enable)
     CheckState(Device, Enable, Enable ? "enabled" : "disabled");
 }
 
-static void Render(CLIENT *Client, const char *When)
+void RenderAndCheck(CLIENT *Client, const char *When)
 {
     D3DKMT_HANDLE Memory = CreateMemory(Client, SIZE);
     NTSTATUS Status = MakeResident(Client, Memory);
@@ -100,7 +100,7 @@ static BOOL Prepare(STALE *Stale, const GPU *Gpu)
     Stale->HwQueues = SchedulesInHardware(Gpu);
     if (!CreateClient(&Stale->Client, Gpu, 0))
         return FALSE;
-    Render(&Stale->Client, "before");
+    RenderAndCheck(&Stale->Client, "before");
     Stale->Memory = CreateMemory(&Stale->Client, SIZE);
     Status = MakeResident(&Stale->Client, Stale->Memory);
     ok(Status == STATUS_SUCCESS, "Making memory resident failed: %08lx\n", Status);
@@ -131,7 +131,6 @@ static BOOL Prepare(STALE *Stale, const GPU *Gpu)
     return TRUE;
 }
 
-/* What a program gets from its handles after the adapter is gone */
 static void test_stale_handles(STALE *Stale)
 {
     CLIENT *Client = &Stale->Client;
@@ -392,9 +391,105 @@ START_TEST(restart)
         }
         if (!CreateClient(&Client, &Gpu, 0))
             break;
-        Render(&Client, "after");
+        RenderAndCheck(&Client, "after");
         DestroyClient(&Client);
         ok(GpuRead(&Gpu, TESTGPU_HEAD(0, TESTGPU_HEAD_CONTROL)) != 0xFFFFFFFF, "The registers are not there\n");
     }
     GpuClose(&Gpu);
+}
+
+static void CheckWindow(const char *When)
+{
+    ULONG Board, Window;
+    GPU Gpu;
+
+    if (!GpuOpen(&Gpu))
+    {
+        ok(FALSE, "%s: the test GPU has no adapter\n", When);
+        return;
+    }
+    Board = GpuRead(&Gpu, TESTGPU_REG_BOARD_MEMORY);
+    Window = GpuRead(&Gpu, TESTGPU_REG_WINDOW);
+    ok(Window == Board, "%s: the driver was given %lu of the card's %lu MB\n", When, Window, Board);
+    GpuClose(&Gpu);
+}
+
+/* A card with a Resizable BAR is given its largest window: learn.microsoft.com, "System and driver support for Resizable BAR" */
+START_TEST(window)
+{
+    DEVINST Device = 0;
+
+    ok(GpuInstall(), "The test GPU's driver was not installed\n");
+    CheckWindow("installed");
+    if (!FindDevice(&Device))
+    {
+        skip("The test GPU was not found\n");
+        return;
+    }
+    SwitchDevice(Device, FALSE);
+    SwitchDevice(Device, TRUE);
+    CheckWindow("restarted");
+}
+
+static void CheckMessages(const char *When)
+{
+    ULONG Messages, Mask, Engine, Index, Reports[TESTGPU_MESSAGES] = {0};
+    CLIENT Client;
+    LONG64 First;
+    CALLS Calls;
+    GPU Gpu;
+
+    if (!GpuOpen(&Gpu))
+    {
+        ok(FALSE, "%s: the test GPU has no adapter\n", When);
+        return;
+    }
+    Messages = GpuRead(&Gpu, TESTGPU_REG_MESSAGES);
+    Mask = Messages ? (1u << Messages) - 1 : 1;
+    ok(GpuRead(&Gpu, TESTGPU_REG_CONNECTED) == Mask, "%s: messages %lx are connected, expected %lx\n", When, GpuRead(&Gpu, TESTGPU_REG_CONNECTED), Mask);
+    ok(GpuRead(&Gpu, TESTGPU_REG_SYNCHRONIZED) == Mask, "%s: the driver could synchronize with %lx, expected %lx\n", When,
+       GpuRead(&Gpu, TESTGPU_REG_SYNCHRONIZED), Mask);
+    First = GpuMark(&Gpu);
+    for (Engine = 0; Engine < TESTGPU_ENGINES; Engine++)
+    {
+        if (!CreateClient(&Client, &Gpu, Engine))
+            continue;
+        RenderAndCheck(&Client, When);
+        DestroyClient(&Client);
+    }
+    Calls = GpuCalls(&Gpu, First);
+    CheckCalls(&Calls);
+    for (Index = 0; Index < Calls.Count; Index++)
+    {
+        const TESTGPU_TRACE_RECORD *Record = &Calls.Records[Index];
+
+        if (Record->Ddi != TestGpuInterrupt)
+            continue;
+        ok(Record->Arguments[0] < (Messages ? Messages : 1), "%s: message %I64u\n", When, Record->Arguments[0]);
+        if (Record->Arguments[0] < TESTGPU_MESSAGES)
+            Reports[Record->Arguments[0]]++;
+    }
+    for (Index = 0; Index < TESTGPU_ENGINES; Index++)
+    {
+        ok(Reports[Messages ? 1 + Index : 0] != 0, "%s: no interrupt came with the message of engine %lu\n", When, Index);
+    }
+    FreeCalls(&Calls);
+    GpuClose(&Gpu);
+}
+
+/* A card with several MSI-X messages: each has its own interrupt, and the driver is told which one came */
+START_TEST(messages)
+{
+    DEVINST Device = 0;
+
+    ok(GpuInstall(), "The test GPU's driver was not installed\n");
+    CheckMessages("installed");
+    if (!FindDevice(&Device))
+    {
+        skip("The test GPU was not found\n");
+        return;
+    }
+    SwitchDevice(Device, FALSE);
+    SwitchDevice(Device, TRUE);
+    CheckMessages("restarted");
 }

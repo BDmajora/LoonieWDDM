@@ -6,12 +6,7 @@
 
 #include "dxgkrnl_private.h"
 
-/*
- * ReactOS exposes the kernel IOMMU interface shape, but no platform provider
- * currently owns a DMA-remapping domain for a graphics adapter. Mapping must
- * therefore fail explicitly; an identity mapping would defeat isolation and
- * falsely advertise successful DMA translation.
- */
+/* These exports take no domain, and remap.c maps adapter memory through the domain interface. An identity mapping would defeat isolation. */
 NTSTATUS
 CDECL
 SysMmMapIommuContiguousRange(

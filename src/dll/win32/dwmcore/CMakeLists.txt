@@ -15,6 +15,7 @@ add_library(dwmcore MODULE
     ../../../base/system/dwm/dxreadback.cpp
     ../../../base/system/dwm/gpucomp.c
     ../../../base/system/dwm/gpud3d.cpp
+    ../../../base/system/dwm/gpueffect.cpp
     ../../../base/system/dwm/backdrop.cpp
     ../../../base/system/dwm/chrome.cpp
     ../../../base/system/dwm/visualtree.cpp

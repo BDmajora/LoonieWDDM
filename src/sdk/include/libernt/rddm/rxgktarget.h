@@ -103,11 +103,7 @@ typedef struct _RXGK_TARGET_MONITOR_PACKET
 
 C_ASSERT(sizeof(RXGK_TARGET_MONITOR_PACKET) == 272);
 
-/*
- * RXGK_ESCAPE_TARGET_MODE returns the timing a target runs at, which differs
- * between the monitors of a clone. Answered by dxgkrnl itself; a target that
- * no source drives returns STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY.
- */
+/* Answered by dxgkrnl; a target that no source drives returns STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY. */
 #define RXGK_ESCAPE_TARGET_MODE             0x52580006U
 
 #define RXGK_TARGET_MODE_VERSION_1          1U

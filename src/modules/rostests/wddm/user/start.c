@@ -118,7 +118,6 @@ static void test_perf_data(const GPU *Gpu)
         First = GpuMark(Gpu);
         Status = D3DKMTQueryAdapterInfo(&Query);
         Calls = GpuCalls(Gpu, First);
-        /* The driver told its limits and versions when it started, or refused to */
         Constant = Queries[Index].Type == KMTQAITYPE_ADAPTERPERFDATA_CAPS || Queries[Index].Type == KMTQUITYPE_GPUVERSION;
         ok(Status == (Constant ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED), "Asking for %s: %08lx\n", Queries[Index].Name, Status);
         ok(CountCalls(&Calls, TestGpuQueryAdapterInfo) == !Constant, "Asking for %s: %lu driver calls\n", Queries[Index].Name,

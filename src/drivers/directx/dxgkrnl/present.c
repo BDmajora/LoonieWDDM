@@ -1593,7 +1593,6 @@ NTSTATUS DxgkPresentGetQueueLimitState(_In_ PDXGKRNL_DEVICE Device, _In_ D3DDDI_
     return Status;
 }
 
-/* Turns a snapshot of the desktop source into one of a source that has a primary and a staging surface of its own */
 static NTSTATUS
 DxgkpSelectSourceSurfaces(
     _Inout_ PDXGKRNL_SHARED_SURFACE_SNAPSHOT Snapshot,
@@ -4772,6 +4771,7 @@ DxgkpPresentSubmitDirect(
     DXGKARG_PATCH PatchArgs;
     ULONG SubmissionFenceId;
     NTSTATUS Status;
+    BOOLEAN NodePowerCounted = FALSE;
 
     *OutSubmissionFenceId = 0;
 
@@ -4850,6 +4850,11 @@ DxgkpPresentSubmitDirect(
     SubmitArgs.NodeOrdinal = PresentNode;
     SubmitArgs.EngineOrdinal = PresentEngine;
     SubmitArgs.Flags = SubmitFlags;
+    if (!DxgkUseNodePower(Adapter, PresentNode, &NodePowerCounted))
+    {
+        Status = STATUS_DEVICE_BUSY;
+        goto Failed;
+    }
     if (!DxgkAcquireKmdCall(Adapter))
     {
         Status = STATUS_DELETE_PENDING;
@@ -4881,10 +4886,14 @@ DxgkpPresentSubmitDirect(
         KeBugCheckEx(0x119, 0x2, (ULONG_PTR)Status, (ULONG_PTR)&SubmitArgs, (ULONG_PTR)Adapter);
 
     DxgkCommitTrackedDmaBuffer(Adapter, Reservation);
+    if (NodePowerCounted)
+        DxgkReleaseNodePower(Adapter, PresentNode);
     *OutSubmissionFenceId = SubmissionFenceId;
     return STATUS_SUCCESS;
 
 Failed:
+    if (NodePowerCounted)
+        DxgkReleaseNodePower(Adapter, PresentNode);
     DxgkCancelTrackedDmaBuffer(Reservation);
     return Status;
 }

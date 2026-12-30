@@ -103,6 +103,7 @@ typedef struct _WDDMGPU_DEVICE
     PVOID UserTrace;
     PMDL TraceMdl;
     volatile LONG InterruptEnable;
+    ULONG Messages;
     volatile LONG HotplugPending;
     volatile LONG Allocations;
     PIO_WORKITEM HotplugWork;
@@ -160,7 +161,6 @@ extern ULONG DriverOptions;
 extern ULONG LinkCapabilities;
 extern ULONG FeatureState;
 
-/* trace.c */
 PTESTGPU_TRACE_RECORD TraceCall(TESTGPU_DDI Ddi, ULONG64 A0, ULONG64 A1, ULONG64 A2, ULONG64 A3, ULONG64 A4, ULONG64 A5,
                                 ULONG64 A6);
 NTSTATUS TraceDone(PTESTGPU_TRACE_RECORD Record, NTSTATUS Status);
@@ -180,7 +180,6 @@ VOID TraceRead(PTESTGPU_ESCAPE Escape, ULONG Capacity);
 #define TRACE6(Ddi, A0, A1, A2, A3, A4, A5) TraceCall(TestGpu##Ddi, A(A0), A(A1), A(A2), A(A3), A(A4), A(A5), 0)
 #define TRACE7(Ddi, A0, A1, A2, A3, A4, A5, A6) TraceCall(TestGpu##Ddi, A(A0), A(A1), A(A2), A(A3), A(A4), A(A5), A(A6))
 
-/* device.c */
 FORCEINLINE ULONG GpuRead(PWDDMGPU_DEVICE Device, ULONG Register)
 {
     return READ_REGISTER_ULONG((PULONG)(Device->Registers + Register));
@@ -206,6 +205,10 @@ DXGKDDI_QUERY_DEVICE_DESCRIPTOR GpuQueryDeviceDescriptor;
 DXGKDDI_SET_POWER_STATE GpuSetPowerState;
 DXGKDDI_RESET_DEVICE GpuResetDevice;
 DXGKDDI_NOTIFY_ACPI_EVENT GpuNotifyAcpiEvent;
+DXGKDDISETPOWERCOMPONENTFSTATE GpuSetPowerComponentFState;
+DXGKDDISETPOWERPSTATE GpuSetPowerPState;
+DXGKDDIPOWERRUNTIMECONTROLREQUEST GpuPowerRuntimeControlRequest;
+DXGKDDI_POWERRUNTIMESETDEVICEHANDLE GpuPowerRuntimeSetDeviceHandle;
 DXGKDDI_UNLOAD GpuUnload;
 DXGKDDI_QUERYADAPTERINFO GpuQueryAdapterInfo;
 DXGKDDI_GETNODEMETADATA GpuGetNodeMetadata;
@@ -220,7 +223,6 @@ DXGKDDI_QUERYCONNECTIONCHANGE GpuQueryConnectionChange;
 VOID GpuQueueChange(PWDDMGPU_DEVICE Device, ULONG Entry, DXGK_CONNECTION_STATUS Status);
 VOID GpuDescribeChange(PWDDMGPU_DEVICE Device, ULONG Entry, DXGK_CONNECTION_CHANGE *Change);
 
-/* render.c */
 DXGKDDI_CREATEDEVICE GpuCreateDevice;
 DXGKDDI_DESTROYDEVICE GpuDestroyDevice;
 DXGKDDI_CREATECONTEXT GpuCreateContext;
@@ -247,10 +249,10 @@ DXGKDDI_RESETENGINE GpuResetEngine;
 DXGKDDI_QUERYDEPENDENTENGINEGROUP GpuQueryDependentEngineGroup;
 DXGKDDI_COLLECTDBGINFO GpuCollectDbgInfo;
 
-/* mmu.c */
 VOID GpuQueryMmuCaps(DXGK_GPUMMUCAPS *Caps);
 NTSTATUS GpuQueryPageTableLevel(ULONG Level, DXGK_PAGE_TABLE_LEVEL_DESC *Description);
 ULONG64 GpuPhysicalAddress(ULONG SegmentId, ULONG64 Address);
+VOID GpuSetAperture(PWDDMGPU_DEVICE Device, SIZE_T Index, ULONG64 Address);
 BOOLEAN GpuUpdatePageTable(PDXGKARG_BUILDPAGINGBUFFER Paging, PTESTGPU_COMMAND *Command, ULONG Room);
 VOID GpuSubmit(PWDDMGPU_DEVICE Device, ULONG Node, ULONG64 Address, ULONG64 Root, ULONG Length, ULONG Fence);
 DXGKDDI_CREATEPROCESS GpuCreateProcess;
@@ -259,7 +261,6 @@ DXGKDDI_GETROOTPAGETABLESIZE GpuGetRootPageTableSize;
 DXGKDDI_SETROOTPAGETABLE GpuSetRootPageTable;
 DXGKDDI_SUBMITCOMMANDVIRTUAL GpuSubmitCommandVirtual;
 
-/* hwqueue.c */
 VOID GpuOfferFeature(PWDDMGPU_DEVICE Device, DXGK_FEATURE_ID Feature);
 VOID GpuAskForFeatures(PWDDMGPU_DEVICE Device);
 DXGKDDI_QUERY_INTERFACE GpuQueryInterface;
@@ -285,7 +286,6 @@ DXGKDDI_RESUMECONTEXT GpuResumeContext;
 DXGKDDI_PRESENTTOHWQUEUE GpuPresentToHwQueue;
 DXGKDDI_SIGNALMONITOREDFENCE GpuSignalMonitoredFence;
 
-/* fence.c */
 VOID GpuQueryFenceInterface(PWDDMGPU_DEVICE Device, DXGK_FEATURE_INTERFACE *Interface);
 NTSTATUS GpuQueryFenceCaps(PVOID Output, ULONG Size);
 DXGKDDI_CREATENATIVEFENCE GpuCreateNativeFence;
@@ -297,7 +297,6 @@ DXGKDDI_UPDATECURRENTVALUESFROMCPU GpuUpdateCurrentValues;
 DXGKDDI_SETNATIVEFENCELOGBUFFER GpuSetNativeFenceLogBuffer;
 DXGKDDI_UPDATENATIVEFENCELOGS GpuUpdateNativeFenceLogs;
 
-/* flipqueue.c */
 VOID GpuResetFlipQueues(PWDDMGPU_DEVICE Device);
 VOID GpuReportFlips(PWDDMGPU_DEVICE Device, ULONG Heads, BOOLEAN Enable);
 NTSTATUS GpuQueueFlip(PWDDMGPU_DEVICE Device, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Flip);
@@ -307,7 +306,6 @@ DXGKDDI_UPDATEFLIPQUEUELOG GpuUpdateFlipQueueLog;
 DXGKDDI_CANCELFLIPS GpuCancelFlips;
 DXGKDDI_SETINTERRUPTTARGETPRESENTID GpuSetInterruptTargetPresentId;
 
-/* display.c */
 VOID GpuStagePlane(PWDDMGPU_DEVICE Device, ULONG Head, ULONG Plane, ULONG64 Address, ULONG64 PresentId, ULONG Pitch, ULONG Pixel,
                    POINT Source, const RECT *Target);
 VOID GpuNotifyVSync(PWDDMGPU_DEVICE Device, ULONG Head);
@@ -340,4 +338,4 @@ DXGKDDI_SETPOINTERPOSITION GpuSetPointerPosition;
 DXGKDDI_SETPOINTERSHAPE GpuSetPointerShape;
 DXGKDDI_SETPALETTE GpuSetPalette;
 
-#endif /* _WDDMGPU_H_ */
+#endif

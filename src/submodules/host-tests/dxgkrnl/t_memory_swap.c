@@ -8,6 +8,7 @@
 #include "drivers/directx/dxgkrnl/vidmm.c"
 #include "drivers/directx/dxgkrnl/vidmm_worker_drain_core.c"
 #include <hostrt.h>
+#include "no_remap_no_components.h"
 #include "drivers/directx/dxgmms2/vidmm_core.c"
 
 #define PIECE       0x10000

@@ -180,7 +180,6 @@ static VOID CheckLease(PDXGKRNL_DEVICE Device, ULONG Source, NTSTATUS Expected)
         DxgkVidPnReleaseScanoutLease();
 }
 
-/* A frame of the desktop's own device, copied for the compositor of Generation or, with 0, for GDI */
 static VOID CheckCopyLease(ULONG64 Generation, BOOLEAN Expected)
 {
     BOOLEAN Program;

@@ -652,7 +652,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_SetGammaControl(IDXGIOutput6 *iface
         return E_OUTOFMEMORY;
     }
     output->gamma->control = *gamma_control;
-    hr = dxgi_set_wddm_gamma(output->device_name, output->gamma, output->owner_device);
+    hr = dxgi_set_wddm_gamma(output->device_name, output->gamma, output->owner_device, output->owner_window);
     dxgi_unlock();
     return hr == DXGI_ERROR_DEVICE_REMOVED ? S_OK : hr;
 }
@@ -767,9 +767,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_DuplicateOutput1(IDXGIOutput6 *ifac
 {
     UINT i;
 
-    /* TODO: refuse callers that are not per-monitor DPI aware */
     if (!device || !output_duplication || (flags & ~DXGI_OUTDUPL_COMPOSITED_UI_CAPTURE_ONLY) || !format_count || !formats)
         return E_INVALIDARG;
+    *output_duplication = NULL;
+    if (!AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        return DXGI_ERROR_UNSUPPORTED;
     for (i = 0; i < format_count; ++i)
     {
         if (formats[i] == DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -850,7 +852,7 @@ struct dxgi_output *unsafe_impl_from_IDXGIOutput(IDXGIOutput *iface)
     return CONTAINING_RECORD(iface, struct dxgi_output, IDXGIOutput6_iface);
 }
 
-void WINAPI RosDxgiSetOutputOwned(IDXGIOutput *iface, BOOL owned, UINT owner_device)
+void WINAPI RosDxgiSetOutputOwned(IDXGIOutput *iface, BOOL owned, UINT owner_device, HWND window)
 {
     struct dxgi_output *output = impl_from_IDXGIOutput6((IDXGIOutput6 *)iface);
 
@@ -861,6 +863,7 @@ void WINAPI RosDxgiSetOutputOwned(IDXGIOutput *iface, BOOL owned, UINT owner_dev
     if (!owned && output->gamma)
         dxgi_reset_wddm_gamma(output->gamma);
     output->owner_device = owned ? owner_device : 0;
+    output->owner_window = owned ? window : NULL;
     WriteRelease(&output->owned, !!owned);
     dxgi_unlock();
 }

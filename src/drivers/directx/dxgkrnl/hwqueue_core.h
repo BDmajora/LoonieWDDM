@@ -10,7 +10,6 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 
-/* HwSchMode in the GraphicsDrivers key */
 #define DXGK_HWSCH_MODE_ON              2
 
 /* First progress value of the paging queue, just below the 32-bit wrap */

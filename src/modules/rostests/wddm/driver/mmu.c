@@ -33,9 +33,27 @@ NTSTATUS GpuQueryPageTableLevel(ULONG Level, DXGK_PAGE_TABLE_LEVEL_DESC *Descrip
     return STATUS_SUCCESS;
 }
 
+static ULONG64 Aperture[TESTGPU_APERTURE_SIZE >> PAGE_SHIFT];
+
+VOID GpuSetAperture(PWDDMGPU_DEVICE Device, SIZE_T Index, ULONG64 Address)
+{
+    ASSERT(Index < RTL_NUMBER_OF(Aperture));
+    ASSERT((Address & (PAGE_SIZE - 1)) == 0);
+    ASSERT(Address >> PAGE_SHIFT <= MAXULONG);
+    Aperture[Index] = Address;
+    GpuWrite(Device, TESTGPU_REG_APERTURE_INDEX, (ULONG)Index);
+    GpuWrite(Device, TESTGPU_REG_APERTURE_PAGE, (ULONG)(Address >> PAGE_SHIFT));
+}
+
 ULONG64 GpuPhysicalAddress(ULONG SegmentId, ULONG64 Address)
 {
-    ASSERT(SegmentId <= TESTGPU_SEGMENT);
+    ASSERT(SegmentId <= TESTGPU_SEGMENT_APERTURE);
+    if (SegmentId == TESTGPU_SEGMENT_APERTURE)
+    {
+        ASSERT(Address < TESTGPU_APERTURE_SIZE);
+        ASSERT(Aperture[Address >> PAGE_SHIFT] != 0);
+        return Aperture[Address >> PAGE_SHIFT] + (Address & (PAGE_SIZE - 1));
+    }
     return SegmentId != 0 ? TESTGPU_ADDRESS_VRAM | Address : Address;
 }
 
@@ -52,7 +70,6 @@ static ULONG64 NativeEntry(const DXGK_PTE *Entry)
     return Entry->ReadOnly ? Value | TESTGPU_ENTRY_READ_ONLY : Value;
 }
 
-/* Continues at MultipassOffset, returns FALSE when the DMA buffer is too small for the rest */
 BOOLEAN GpuUpdatePageTable(PDXGKARG_BUILDPAGINGBUFFER Paging, PTESTGPU_COMMAND *Command, ULONG Room)
 {
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update = &Paging->UpdatePageTable;

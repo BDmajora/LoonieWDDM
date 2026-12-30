@@ -43,6 +43,25 @@
 /* What the driver still held and which heads were still lit when it was stopped last; a reset keeps both */
 #define TESTGPU_REG_STOP_LEFT       0x0044
 #define TESTGPU_REG_STOP_HEADS      0x0048
+/* Megabytes of memory on the card, and of the window to them that the driver was given at its last start */
+#define TESTGPU_REG_BOARD_MEMORY    0x004C
+#define TESTGPU_REG_WINDOW          0x0050
+
+/* MSI-X messages the card has or 0, those that the system connected (one bit each), and those that the driver could
+   synchronize with. With them, engine n reports with message 1 + n, and everything else comes with message 0 */
+#define TESTGPU_REG_MESSAGES        0x0054
+#define TESTGPU_REG_CONNECTED       0x0058
+#define TESTGPU_REG_SYNCHRONIZED    0x005C
+/* The aperture maps page numbers of system memory, 0 for none; writing a page goes on to the next index */
+#define TESTGPU_REG_APERTURE_INDEX  0x0060
+#define TESTGPU_REG_APERTURE_PAGE   0x0064
+#define TESTGPU_APERTURE_SIZE       0x10000000ull
+#define TESTGPU_MESSAGES            (1 + TESTGPU_ENGINES)
+#define TESTGPU_MESSAGE_ENGINE(Engine) (TESTGPU_IRQ_ENGINE(Engine) | TESTGPU_IRQ_FAULT(Engine))
+#define TESTGPU_MESSAGE_BITS(Message) \
+    ((Message) == 0 ? 0x0000FFFFu : TESTGPU_MESSAGE_ENGINE((Message) - 1))
+#define TESTGPU_MESSAGE_TABLE       0x8000
+#define TESTGPU_MESSAGE_PENDING     0x9000
 
 #define TESTGPU_LOG(Call, Irql)     (((Irql) << 16) | (Call))
 
@@ -150,6 +169,7 @@
 #define TESTGPU_STATE_FAULTED       3
 
 #define TESTGPU_ADDRESS_VRAM        0x8000000000000000ull
+#define TESTGPU_ADDRESS_APERTURE    0x4000000000000000ull
 
 #define TESTGPU_CMD_NOP             0
 #define TESTGPU_CMD_FILL            1
@@ -228,6 +248,8 @@ typedef struct _TESTGPU_COMMAND
     X(SetFlipQueueLogBuffer) X(UpdateFlipQueueLog) X(CancelFlips) X(SetInterruptTargetPresentId) X(FlipTarget) X(NotifyFlipLogged) \
     X(QueryInterface) X(QueryFeatureSupport) X(FeatureEnabled) \
     X(FenceInterface) X(InvalidateHwContext) X(CreateNativeFence) X(DestroyNativeFence) X(OpenNativeFence) X(CloseNativeFence) X(UpdateMonitoredValues) \
-    X(UpdateCurrentValues) X(SetNativeFenceLogBuffer) X(UpdateNativeFenceLogs) X(NotifyAcpiEvent)
+    X(UpdateCurrentValues) X(SetNativeFenceLogBuffer) X(UpdateNativeFenceLogs) X(NotifyAcpiEvent) \
+    X(SetPowerComponentFState) X(PowerRuntimeControlRequest) X(PowerRuntimeSetDeviceHandle) X(SetPowerPState) \
+    X(BeginExclusiveAccess) X(EndExclusiveAccess)
 
-#endif /* _TESTGPU_H_ */
+#endif

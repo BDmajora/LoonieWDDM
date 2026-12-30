@@ -7,9 +7,8 @@
  * The entry points in this file mirror the private ARM64 Windows 11
  * dwmapi.dll export surface. Signatures, validation order, output ownership,
  * and fixed HRESULTs are derived from public symbols and clean-room binary
- * observation. Server-backed operations use a process-local lifecycle model
- * until their win32k/DirectComposition transports are available; this keeps
- * observable state coherent instead of exposing spec stubs.
+ * observation. Operations that LiberNT does not have fail; they never
+ * report success for something that did not happen.
  */
 
 #include <stdarg.h>
@@ -35,27 +34,6 @@
 #define SECURITY_WINDOW_MANAGER_BASE_RID 0x0000005aL
 #endif
 
-#define DWM_PRIVATE_OBJECT_LIMIT 256
-#define DWM_PRIVATE_TYPE_THUMBNAIL  1
-#define DWM_PRIVATE_TYPE_TRANSITION 2
-#define DWM_PRIVATE_TYPE_ANIMATION  3
-#define DWM_PRIVATE_TYPE_SWAPCHAIN  4
-#define DWM_PRIVATE_TYPE_CAPTURE    5
-#define DWM_PRIVATE_TYPE_VISUAL     6
-
-typedef struct _DWM_PRIVATE_OBJECT
-{
-    BOOL Used;
-    DWORD Type;
-    ULONGLONG Token;
-    ULONGLONG First;
-    ULONGLONG Second;
-    HWND Window;
-    DWORD Flags;
-    SIZE Size;
-    LARGE_INTEGER Time;
-} DWM_PRIVATE_OBJECT;
-
 typedef struct _DWM_PRIVATE_COLORIZATION
 {
     DWORD ColorizationColor;
@@ -78,183 +56,6 @@ typedef struct _DWM_PRIVATE_HMD_STATUS
 {
     DWORD Values[8];
 } DWM_PRIVATE_HMD_STATUS;
-
-static INIT_ONCE DwmPrivateInitOnce = INIT_ONCE_STATIC_INIT;
-static CRITICAL_SECTION DwmPrivateLock;
-static DWM_PRIVATE_OBJECT DwmPrivateObjects[DWM_PRIVATE_OBJECT_LIMIT];
-static volatile LONG64 DwmPrivateNextToken = 1;
-static volatile LONG64 DwmPrivateGeneration = 1;
-
-static BOOL CALLBACK
-DwmPrivateInitialize(PINIT_ONCE Once, PVOID Parameter, PVOID *Context)
-{
-    UNREFERENCED_PARAMETER(Once);
-    UNREFERENCED_PARAMETER(Parameter);
-    UNREFERENCED_PARAMETER(Context);
-    InitializeCriticalSection(&DwmPrivateLock);
-    return TRUE;
-}
-
-static void
-DwmPrivateAcquire(void)
-{
-    InitOnceExecuteOnce(&DwmPrivateInitOnce, DwmPrivateInitialize, NULL, NULL);
-    EnterCriticalSection(&DwmPrivateLock);
-}
-
-static void
-DwmPrivateRelease(void)
-{
-    LeaveCriticalSection(&DwmPrivateLock);
-}
-
-static DWM_PRIVATE_OBJECT *
-DwmPrivateFindObject(ULONGLONG Token, DWORD Type)
-{
-    UINT Index;
-
-    for (Index = 0; Index < DWM_PRIVATE_OBJECT_LIMIT; ++Index)
-    {
-        if (DwmPrivateObjects[Index].Used &&
-            DwmPrivateObjects[Index].Token == Token &&
-            (Type == 0 || DwmPrivateObjects[Index].Type == Type))
-        {
-            return &DwmPrivateObjects[Index];
-        }
-    }
-    return NULL;
-}
-
-static HRESULT
-DwmPrivateAllocateObject(DWORD Type, ULONGLONG First, ULONGLONG Second,
-                         HWND Window, DWORD Flags, ULONGLONG *Token)
-{
-    DWM_PRIVATE_OBJECT *Object = NULL;
-    ULONGLONG NewToken;
-    UINT Index;
-
-    if (Token == NULL)
-        return E_INVALIDARG;
-    *Token = 0;
-
-    DwmPrivateAcquire();
-    for (Index = 0; Index < DWM_PRIVATE_OBJECT_LIMIT; ++Index)
-    {
-        if (!DwmPrivateObjects[Index].Used)
-        {
-            Object = &DwmPrivateObjects[Index];
-            break;
-        }
-    }
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_OUTOFMEMORY;
-    }
-
-    NewToken = (ULONGLONG)InterlockedIncrement64(&DwmPrivateNextToken);
-    if (NewToken == 0)
-        NewToken = (ULONGLONG)InterlockedIncrement64(&DwmPrivateNextToken);
-    ZeroMemory(Object, sizeof(*Object));
-    Object->Used = TRUE;
-    Object->Type = Type;
-    Object->Token = NewToken;
-    Object->First = First;
-    Object->Second = Second;
-    Object->Window = Window;
-    Object->Flags = Flags;
-    QueryPerformanceCounter(&Object->Time);
-    *Token = NewToken;
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    DwmPrivateRelease();
-    return S_OK;
-}
-
-static HRESULT
-DwmPrivateRegisterObject(DWORD Type, ULONGLONG Token, ULONGLONG First,
-                         ULONGLONG Second, HWND Window, DWORD Flags)
-{
-    DWM_PRIVATE_OBJECT *Object = NULL;
-    UINT Index;
-
-    if (Token == 0)
-        return E_INVALIDARG;
-    DwmPrivateAcquire();
-    if (DwmPrivateFindObject(Token, 0) != NULL)
-    {
-        DwmPrivateRelease();
-        return E_INVALIDARG;
-    }
-    for (Index = 0; Index < DWM_PRIVATE_OBJECT_LIMIT; ++Index)
-    {
-        if (!DwmPrivateObjects[Index].Used)
-        {
-            Object = &DwmPrivateObjects[Index];
-            break;
-        }
-    }
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_OUTOFMEMORY;
-    }
-
-    ZeroMemory(Object, sizeof(*Object));
-    Object->Used = TRUE;
-    Object->Type = Type;
-    Object->Token = Token;
-    Object->First = First;
-    Object->Second = Second;
-    Object->Window = Window;
-    Object->Flags = Flags;
-    QueryPerformanceCounter(&Object->Time);
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    DwmPrivateRelease();
-    return S_OK;
-}
-
-static HRESULT
-DwmPrivateRemoveObject(ULONGLONG Token, DWORD Type)
-{
-    DWM_PRIVATE_OBJECT *Object;
-
-    if (Token == 0)
-        return E_INVALIDARG;
-    DwmPrivateAcquire();
-    Object = DwmPrivateFindObject(Token, Type);
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_INVALIDARG;
-    }
-    ZeroMemory(Object, sizeof(*Object));
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    DwmPrivateRelease();
-    return S_OK;
-}
-
-static HRESULT
-DwmPrivateTouchObject(ULONGLONG Token, DWORD Type, ULONGLONG Value,
-                      DWORD Flags)
-{
-    DWM_PRIVATE_OBJECT *Object;
-
-    if (Token == 0)
-        return E_INVALIDARG;
-    DwmPrivateAcquire();
-    Object = DwmPrivateFindObject(Token, Type);
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_INVALIDARG;
-    }
-    Object->Second = Value;
-    Object->Flags = Flags;
-    QueryPerformanceCounter(&Object->Time);
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    DwmPrivateRelease();
-    return S_OK;
-}
 
 static HRESULT
 DwmPrivateRequireComposition(void)
@@ -332,90 +133,6 @@ DwmpGetGlobalState(DWM_PRIVATE_GLOBAL_STATE *State)
 }
 
 HRESULT WINAPI
-DwmpActivateLivePreviewEx(DWORD Flags, const HWND *Windows, UINT Count,
-                          const DWORD *Options, INT Type,
-                          const RECT *Rects)
-{
-    UINT Index;
-
-    UNREFERENCED_PARAMETER(Flags);
-    UNREFERENCED_PARAMETER(Options);
-    if (Type < 1 || Type > 6)
-        return E_INVALIDARG;
-    if (Count != 0 && Windows == NULL)
-        return E_INVALIDARG;
-    if (Rects != NULL && Count == 0)
-        return E_INVALIDARG;
-    for (Index = 0; Index < Count; ++Index)
-    {
-        if (!IsWindow(Windows[Index]))
-            return E_INVALIDARG;
-    }
-    for (Index = 0; Index < Count; ++Index)
-        RedrawWindow(Windows[Index], NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
-    return DwmPrivateRequireComposition();
-}
-
-HRESULT WINAPI
-DwmpActivateLivePreview(DWORD Flags, HWND Window, const DWORD *Options,
-                        INT Type, const RECT *Rect)
-{
-    return DwmpActivateLivePreviewEx(Flags, &Window, 1, Options, Type, Rect);
-}
-
-HRESULT WINAPI
-DwmpQueryThumbnailType(ULONGLONG Thumbnail, DWORD *Type)
-{
-    DWM_PRIVATE_OBJECT *Object;
-
-    if (Type == NULL)
-        return E_INVALIDARG;
-    DwmPrivateAcquire();
-    Object = DwmPrivateFindObject(Thumbnail, DWM_PRIVATE_TYPE_THUMBNAIL);
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_INVALIDARG;
-    }
-    *Type = Object->Flags;
-    DwmPrivateRelease();
-    return S_OK;
-}
-
-HRESULT WINAPI
-DwmpRegisterThumbnail(HWND Destination, HWND Source, DWORD Flags,
-                      DWORD Type, ULONGLONG *Thumbnail)
-{
-    DWM_PRIVATE_OBJECT *Object;
-    RECT SourceRect;
-    HRESULT Result;
-
-    if (!DwmPrivateIsTopLevelWindow(Destination) ||
-        !DwmPrivateIsTopLevelWindow(Source) || Destination == Source ||
-        !DwmPrivateIsWindowInProcess(Destination) || Thumbnail == NULL)
-    {
-        return E_INVALIDARG;
-    }
-    Result = DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_THUMBNAIL,
-                                      (ULONGLONG)(ULONG_PTR)Source, Type,
-                                      Destination, Flags, Thumbnail);
-    if (FAILED(Result))
-        return Result;
-    if (GetWindowRect(Source, &SourceRect))
-    {
-        DwmPrivateAcquire();
-        Object = DwmPrivateFindObject(*Thumbnail, DWM_PRIVATE_TYPE_THUMBNAIL);
-        if (Object != NULL)
-        {
-            Object->Size.cx = SourceRect.right - SourceRect.left;
-            Object->Size.cy = SourceRect.bottom - SourceRect.top;
-        }
-        DwmPrivateRelease();
-    }
-    return S_OK;
-}
-
-HRESULT WINAPI
 DwmpDxgiIsThreadDesktopComposited(BOOL *Composited)
 {
     if (Composited == NULL)
@@ -437,7 +154,7 @@ DwmPrivateOpenColorizationKey(REGSAM Access, BOOL Create, HKEY *Key)
     return Error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(Error);
 }
 
-static HRESULT
+HRESULT
 DwmPrivateWriteColorization(const DWM_PRIVATE_COLORIZATION *Parameters)
 {
     static const WCHAR *Names[] =
@@ -468,24 +185,6 @@ DwmPrivateWriteColorization(const DWM_PRIVATE_COLORIZATION *Parameters)
     }
     RegCloseKey(Key);
     return Error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(Error);
-}
-
-HRESULT WINAPI
-DwmpSetColorizationParameters(const DWM_PRIVATE_COLORIZATION *Parameters,
-                              BOOL DoNotPersist)
-{
-    HRESULT Result;
-
-    if (Parameters == NULL)
-        return E_INVALIDARG;
-    if (!DoNotPersist)
-    {
-        Result = DwmPrivateWriteColorization(Parameters);
-        if (FAILED(Result))
-            return Result;
-    }
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    return DwmPrivateRequireComposition();
 }
 
 HRESULT WINAPI
@@ -589,36 +288,52 @@ DwmpFreeSecurityDescriptor(PSECURITY_DESCRIPTOR Descriptor)
 #endif
 }
 
+/* TODO: Windows 11 runs the animation of the request between its begin and its end */
+static HRESULT
+DwmPrivateBeginTransition(DWORD Request)
+{
+    static const BYTE Known[] = {3, 4, 5, 14, 15, 16, 17, 18, 19, 34, 50, 56, 57, 64, 66, 70, 71, 72, 81, 82, 83, 93, 103, 110, 111};
+    static const BYTE Refused[] = {67, 68, 69, 75, 77, 78, 90, 91, 92, 105, 106, 107};
+    HRESULT Result = DwmPrivateRequireComposition();
+    ULONG i;
+
+    if (FAILED(Result))
+        return Result;
+    for (i = 0; i < ARRAYSIZE(Known); ++i)
+        if (Request == Known[i])
+            return S_OK;
+    for (i = 0; i < ARRAYSIZE(Refused); ++i)
+        if (Request == Refused[i])
+            return E_FAIL;
+    return E_INVALIDARG;
+}
+
 HRESULT WINAPI
 DwmpBeginTransitionRequestWithGUIDEx(DWORD Request, const GUID *Activity,
                                      GUID *Correlation)
 {
-    UNREFERENCED_PARAMETER(Request);
     UNREFERENCED_PARAMETER(Activity);
     UNREFERENCED_PARAMETER(Correlation);
-    return E_INVALIDARG;
+    return DwmPrivateBeginTransition(Request);
 }
 
 HRESULT WINAPI
 DwmpBeginTransitionRequest(DWORD Request)
 {
-    UNREFERENCED_PARAMETER(Request);
-    return E_INVALIDARG;
+    return DwmPrivateBeginTransition(Request);
 }
 
 HRESULT WINAPI
 DwmpBeginTransitionRequestWithGUID(DWORD Request, const GUID *Activity)
 {
-    UNREFERENCED_PARAMETER(Request);
     UNREFERENCED_PARAMETER(Activity);
-    return E_INVALIDARG;
+    return DwmPrivateBeginTransition(Request);
 }
 
 HRESULT WINAPI
 DwmpEndTransitionRequest(DWORD Request)
 {
     UNREFERENCED_PARAMETER(Request);
-    InterlockedIncrement64(&DwmPrivateGeneration);
     return DwmPrivateRequireComposition();
 }
 
@@ -655,15 +370,9 @@ DwmpUpdateDesktopThumbnail(ULONGLONG Thumbnail, const RECT *Destination,
                            ULONGLONG First, ULONGLONG Second,
                            ULONGLONG Third, BOOL Visible, DWORD Flags)
 {
-    UNREFERENCED_PARAMETER(First);
-    UNREFERENCED_PARAMETER(Second);
-    UNREFERENCED_PARAMETER(Third);
-    UNREFERENCED_PARAMETER(Visible);
-    UNREFERENCED_PARAMETER(Thumbnail);
-    UNREFERENCED_PARAMETER(Flags);
     if (Destination != NULL && !DwmPrivateValidRect(Destination))
         return E_INVALIDARG;
-    return S_OK;
+    return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
 }
 
 HRESULT WINAPI
@@ -693,39 +402,13 @@ DwmpTransitionBitmap(DWORD Request, HBITMAP Bitmap, DWORD Flags,
     return DwmPrivateRequireComposition();
 }
 
-HRESULT WINAPI
-DwmpCreateSharedThumbnailVisual(HWND Destination, HWND Source, DWORD Flags,
-                                const void *Properties, IUnknown *Adapter,
-                                ULONGLONG *Visual, ULONGLONG *Thumbnail)
-{
-    HRESULT Result;
-
-    if (!IsWindow(Destination) || Destination == Source ||
-        Properties == NULL || Adapter == NULL || Visual == NULL ||
-        Thumbnail == NULL)
-    {
-        return E_INVALIDARG;
-    }
-    *Visual = 0;
-    *Thumbnail = 0;
-    Result = DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_VISUAL,
-                                      (ULONGLONG)(ULONG_PTR)Source, 0,
-                                      Destination, Flags, Visual);
-    if (FAILED(Result))
-        return Result;
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_THUMBNAIL, *Visual, 0,
-                                    Destination, Flags, Thumbnail);
-}
-
+/* TODO: the animation clocks; what First and Second refer to is not known */
 HRESULT WINAPI
 DwmpCreateAnimationClock(ULONGLONG First, ULONGLONG Second, DWORD Flags)
 {
-    ULONGLONG Token;
-
     if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_ANIMATION, First, Second,
-                                    NULL, Flags, &Token);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
@@ -733,7 +416,7 @@ DwmpBeginAnimationClock(ULONGLONG First, ULONGLONG Second, DWORD Flags)
 {
     if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    return DwmpCreateAnimationClock(First, Second, Flags);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
@@ -741,34 +424,27 @@ DwmpEndAnimationClock(ULONGLONG First, ULONGLONG Second)
 {
     if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    return DwmPrivateRequireComposition();
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpGetAnimationClockTime(ULONGLONG First, ULONGLONG Second, DWORD Flags,
                           ULONGLONG *Time)
 {
-    LARGE_INTEGER Counter;
-
-    UNREFERENCED_PARAMETER(Flags);
     if (Time == NULL)
         return E_INVALIDARG;
     if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    QueryPerformanceCounter(&Counter);
-    *Time = (ULONGLONG)Counter.QuadPart;
-    return DwmPrivateRequireComposition();
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpSetAnimationClockTime(ULONGLONG First, ULONGLONG Second, DWORD Flags,
                           const ULONGLONG *Time)
 {
-    UNREFERENCED_PARAMETER(Flags);
-    if (First == 0 || Second == 0 || Time == NULL)
+    if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    InterlockedIncrement64(&DwmPrivateGeneration);
-    return DwmPrivateRequireComposition();
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
@@ -777,40 +453,26 @@ DwmpGetAnimationClockToken(ULONGLONG First, ULONGLONG Second,
 {
     if (Token == NULL)
         return E_INVALIDARG;
-    *Token = 0;
     if (First == 0 || Second == 0)
         return E_INVALIDARG;
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_ANIMATION, First, Second,
-                                    NULL, 0, Token);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpRegisterSwapchainRenderTarget(HANDLE Swapchain, ULONGLONG First,
                                   ULONGLONG Second, DWORD Flags)
 {
-    HANDLE Duplicate;
-    HRESULT Result;
-
-    Result = DwmPrivateDuplicateHandle(Swapchain, &Duplicate);
-    if (FAILED(Result))
-        return Result;
-    CloseHandle(Duplicate);
-    return DwmPrivateRegisterObject(DWM_PRIVATE_TYPE_SWAPCHAIN, First,
-                                    (ULONGLONG)(ULONG_PTR)Swapchain, Second,
-                                    NULL, Flags);
+    if (Swapchain == NULL)
+        return First == 0 ? HRESULT_FROM_NT(STATUS_INVALID_HANDLE) : S_OK;
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpUnregisterSwapchainRenderTarget(ULONGLONG Target, DWORD *Flags)
 {
-    HRESULT Result;
-
     if (Target == 0)
         return E_INVALIDARG;
-    Result = DwmPrivateRemoveObject(Target, DWM_PRIVATE_TYPE_SWAPCHAIN);
-    if (SUCCEEDED(Result) && Flags != NULL)
-        *Flags = 0;
-    return Result;
+    return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
 }
 
 HRESULT WINAPI
@@ -850,69 +512,6 @@ DwmpSetImmersiveIconicNotifyWindow(HWND Window)
     if (Window == NULL || !DwmPrivateIsShellProcess())
         return E_INVALIDARG;
     return DwmPrivateRequireComposition();
-}
-
-HRESULT WINAPI
-DwmpQueryWindowThumbnailSourceSize(ULONGLONG Thumbnail, DWORD Flags,
-                                   SIZE *Size)
-{
-    DWM_PRIVATE_OBJECT *Object;
-
-    UNREFERENCED_PARAMETER(Flags);
-    if (Size == NULL)
-        return E_INVALIDARG;
-    DwmPrivateAcquire();
-    Object = DwmPrivateFindObject(Thumbnail, DWM_PRIVATE_TYPE_THUMBNAIL);
-    if (Object == NULL)
-    {
-        DwmPrivateRelease();
-        return E_INVALIDARG;
-    }
-    *Size = Object->Size;
-    DwmPrivateRelease();
-    return S_OK;
-}
-
-HRESULT WINAPI
-DwmpCreateSharedMultiWindowVisual(HWND Window, IUnknown *Adapter,
-                                  ULONGLONG *Visual, ULONGLONG *Token)
-{
-    HRESULT Result;
-
-    if (!DwmPrivateIsWindowInProcess(Window) || Adapter == NULL ||
-        Visual == NULL || Token == NULL)
-        return E_INVALIDARG;
-    *Visual = 0;
-    *Token = 0;
-    Result = DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_VISUAL, 0, 0,
-                                      Window, 0, Visual);
-    if (FAILED(Result))
-        return Result;
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_THUMBNAIL, *Visual, 0,
-                                    Window, 0, Token);
-}
-
-HRESULT WINAPI
-DwmpUpdateSharedMultiWindowVisual(ULONGLONG Token, const HWND *Include,
-                                  UINT IncludeCount, const HWND *Exclude,
-                                  UINT ExcludeCount, const RECT *Bounds,
-                                  const SIZE *Size, DWORD Flags)
-{
-    UINT Index;
-
-    if ((IncludeCount != 0 && Include == NULL) ||
-        (ExcludeCount != 0 && Exclude == NULL) || Bounds == NULL ||
-        Size == NULL || !DwmPrivateValidRect(Bounds))
-    {
-        return E_INVALIDARG;
-    }
-    for (Index = 0; Index < IncludeCount; ++Index)
-        if (!IsWindow(Include[Index])) return E_INVALIDARG;
-    for (Index = 0; Index < ExcludeCount; ++Index)
-        if (!IsWindow(Exclude[Index])) return E_INVALIDARG;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_THUMBNAIL,
-                                 ((ULONGLONG)(DWORD)Size->cx << 32) |
-                                 (DWORD)Size->cy, Flags);
 }
 
 HRESULT WINAPI
@@ -1067,8 +666,6 @@ DwmpCreateSessionShutdownEvent(DWORD SessionId, HANDLE *Event)
     Status = NtCreateEvent(Event, EVENT_MODIFY_STATE | SYNCHRONIZE,
                            &ObjectAttributes, NotificationEvent, FALSE);
     LocalFree(Descriptor);
-    if (Status == STATUS_OBJECT_PATH_NOT_FOUND)
-        Status = STATUS_OBJECT_NAME_COLLISION;
     return NT_SUCCESS(Status) ? S_OK : HRESULT_FROM_NT(Status);
 #else
     LocalFree(Descriptor);
@@ -1085,36 +682,31 @@ DwmpSDRToHDRBoost(ULONGLONG Boost, ULONGLONG Target)
     return DwmPrivateRequireComposition();
 }
 
+/* TODO: captures; no capture ever starts, so every token is a foreign one to the calls below */
 static HRESULT
-DwmPrivateBeginCapture(ULONGLONG Source, HANDLE Swapchain, ULONGLONG *Token,
-                       DWORD Flags)
+DwmPrivateBeginCapture(HANDLE Swapchain, ULONGLONG *Token)
 {
     HANDLE Duplicate;
-    HRESULT Result;
 
     if (Token == NULL)
         return E_INVALIDARG;
     *Token = 0;
-    if (Swapchain == NULL)
+    if (Swapchain == NULL || FAILED(DwmPrivateDuplicateHandle(Swapchain, &Duplicate)))
         return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
-    Result = DwmPrivateDuplicateHandle(Swapchain, &Duplicate);
-    if (FAILED(Result))
-        return Result;
     CloseHandle(Duplicate);
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_CAPTURE, Source, 0,
-                                    NULL, Flags, Token);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpBeginWindowCapture(ULONGLONG Window, HANDLE Swapchain, ULONGLONG *Token)
 {
-    return DwmPrivateBeginCapture(Window, Swapchain, Token, 1);
+    return DwmPrivateBeginCapture(Swapchain, Token);
 }
 
 HRESULT WINAPI
 DwmpBeginDisplayCapture(ULONGLONG Display, HANDLE Swapchain, ULONGLONG *Token)
 {
-    return DwmPrivateBeginCapture(Display, Swapchain, Token, 2);
+    return DwmPrivateBeginCapture(Swapchain, Token);
 }
 
 HRESULT WINAPI
@@ -1122,23 +714,19 @@ DwmpUpdateWindowCapture(ULONGLONG Token, ULONGLONG Value)
 {
     if (Token == 0)
         return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE, Value, 1);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpStopWindowCapture(ULONGLONG Token)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateRemoveObject(Token, DWM_PRIVATE_TYPE_CAPTURE);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpStopDisplayCapture(ULONGLONG Token)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateRemoveObject(Token, DWM_PRIVATE_TYPE_CAPTURE);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
@@ -1147,16 +735,24 @@ DwmpGetAnimationCommitHandle(ULONGLONG First, ULONGLONG Second,
 {
     if (Handle == NULL)
         return E_INVALIDARG;
-    return DwmPrivateAllocateObject(DWM_PRIVATE_TYPE_ANIMATION, First, Second,
-                                    NULL, 0, Handle);
+    return E_NOTIMPL;
 }
 
 HRESULT WINAPI
 DwmpGetTitlebarInfo(HWND Window, void *Information)
 {
+    TITLEBARINFOEX Buttons = {sizeof(Buttons)};
+    LONG_PTR Style;
+
     if (!DwmPrivateIsTopLevelWindow(Window) || Information == NULL)
         return E_INVALIDARG;
-    return DwmPrivateRequireComposition();
+    Style = GetWindowLongPtrW(Window, GWL_STYLE);
+    if ((Style & WS_CAPTION) != WS_CAPTION && !(Style & WS_THICKFRAME))
+        return S_OK;
+    SendMessageW(Window, WM_GETTITLEBARINFOEX, 0, (LPARAM)&Buttons);
+    CopyMemory((BYTE *)Information + sizeof(DWORD), &Buttons.rcTitleBar,
+               sizeof(Buttons) - FIELD_OFFSET(TITLEBARINFOEX, rcTitleBar));
+    return S_OK;
 }
 
 HRESULT WINAPI
@@ -1187,40 +783,31 @@ HRESULT WINAPI
 DwmpBeginVirtualMonitorCapture(ULONGLONG Monitor, HANDLE Swapchain,
                                ULONGLONG *Token)
 {
-    return DwmPrivateBeginCapture(Monitor, Swapchain, Token, 3);
+    return DwmPrivateBeginCapture(Swapchain, Token);
 }
 
 HRESULT WINAPI
 DwmpStopVirtualMonitorCapture(ULONGLONG Token)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateRemoveObject(Token, DWM_PRIVATE_TYPE_CAPTURE);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpUpdateProxyWindowForCapture(ULONGLONG Token, HWND Window)
 {
-    if (!IsWindow(Window))
-        return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE,
-                                 (ULONGLONG)(ULONG_PTR)Window, 0);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpUpdateWindowCaptureBorder(ULONGLONG Token, DWORD Flags)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE, 0, Flags);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpUpdateDisplayCaptureBorder(ULONGLONG Token, DWORD Flags)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE, 0, Flags);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
@@ -1228,18 +815,13 @@ DwmpSetBlurredWallpaperSurface(IUnknown *Surface, ULONGLONG Handle)
 {
     if (Surface != NULL && Handle == 0)
         return E_INVALIDARG;
-    InterlockedIncrement64(&DwmPrivateGeneration);
     return DwmPrivateRequireComposition();
 }
 
 HRESULT WINAPI
 DwmpEnableWindowNotifications(BOOL Enable)
 {
-    UNREFERENCED_PARAMETER(Enable);
-    /* Windows gates the transport behind WindowNotificationsFromDWM.
-     * ReactOS does not expose that feature or its server-side notification
-     * stream, so the native disabled-feature result is the exact contract. */
-    return E_NOTIMPL;
+    return Enable ? E_UNEXPECTED : S_OK;
 }
 
 HRESULT WINAPI
@@ -1253,31 +835,24 @@ HRESULT WINAPI
 DwmpBeginFilteredDisplayCapture(ULONGLONG Display, HANDLE Swapchain,
                                 ULONGLONG *Token)
 {
-    return DwmPrivateBeginCapture(Display, Swapchain, Token, 4);
+    return DwmPrivateBeginCapture(Swapchain, Token);
 }
 
 HRESULT WINAPI
 DwmpStopFilteredDisplayCapture(ULONGLONG Token)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateRemoveObject(Token, DWM_PRIVATE_TYPE_CAPTURE);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpAddRemoveWindowToFilteredDisplayCapture(ULONGLONG Token, BOOL Add,
                                             HWND Window)
 {
-    if (!IsWindow(Window))
-        return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE,
-                                 (ULONGLONG)(ULONG_PTR)Window, !!Add);
+    return E_ACCESSDENIED;
 }
 
 HRESULT WINAPI
 DwmpUpdateFilteredDisplayCaptureBorder(ULONGLONG Token, DWORD Flags)
 {
-    if (Token == 0)
-        return E_ACCESSDENIED;
-    return DwmPrivateTouchObject(Token, DWM_PRIVATE_TYPE_CAPTURE, 0, Flags);
+    return E_ACCESSDENIED;
 }

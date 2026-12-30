@@ -579,7 +579,6 @@ UserMonitorFromDevice(
     return (Index < Count) ? Monitors[Index] : UserGetPrimaryMonitor();
 }
 
-/* The monitor that holds all of the rectangle, or NULL */
 PMONITOR
 UserMonitorHoldingRect(
     _In_ const RECT *prc)

@@ -69,12 +69,6 @@
 
 /* MACROS / CONSTANTS *********************************************************/
 
-/*
- * VIDMM_MAX_SEGMENTS: maximum number of memory segments we support.
- * The WDDM spec allows up to 16 segments (IDs 1..16).  We use this as
- * the sanity cap when validating the miniport's NbSegments return value.
- */
-#define VIDMM_MAX_SEGMENTS  16
 #define VIDMM_MAX_SEGMENT_DESCRIPTOR_STRIDE 4096
 
 /* Forward declaration — defined later in this file. */
@@ -459,7 +453,7 @@ static VOID DxgkpVidMmNotifyResidency(_In_ PDXGKVMM_ALLOCATION Allocation, _In_ 
  * pool (cached) is the last resort.  The caller zeroes the memory.
  */
 static PVOID
-DxgkpVidMmAllocateBacking(
+DxgkpVidMmAllocateBackingPages(
     _In_ PDXGKVMM_ALLOCATION Allocation,
     _In_ SIZE_T Bytes)
 {
@@ -545,6 +539,57 @@ DxgkpVidMmAllocateBacking(
     }
     InterlockedIncrement(&PoolCount);
     return ExAllocatePoolWithTag(NonPagedPool, Bytes, TAG_VIDMM_ALLOC);
+}
+
+static VOID
+DxgkpVidMmFreeBackingPages(
+    _In_ PVOID SystemMemory,
+    _In_ SIZE_T Size,
+    _In_opt_ PMDL PagesMdl,
+    _In_ BOOLEAN ContiguousWc,
+    _In_ BOOLEAN ContiguousCached)
+{
+    ASSERT(SystemMemory != NULL);
+
+    DxgkRemapRelease(SystemMemory);
+    if (ContiguousWc)
+    {
+        MmFreeContiguousMemorySpecifyCache(SystemMemory, Size, MmWriteCombined);
+    }
+    else if (ContiguousCached)
+    {
+        MmFreeContiguousMemorySpecifyCache(SystemMemory, Size, MmCached);
+    }
+    else if (PagesMdl != NULL)
+    {
+        MmUnmapLockedPages(SystemMemory, PagesMdl);
+        MmFreePagesFromMdl(PagesMdl);
+        ExFreePool(PagesMdl);
+    }
+    else
+    {
+        ExFreePoolWithTag(SystemMemory, TAG_VIDMM_ALLOC);
+    }
+}
+
+static PVOID
+DxgkpVidMmAllocateBacking(
+    _In_ PDXGKVMM_ALLOCATION Allocation,
+    _In_ SIZE_T Bytes)
+{
+    PVOID SystemMemory = DxgkpVidMmAllocateBackingPages(Allocation, Bytes);
+
+    if (SystemMemory == NULL || Allocation->Adapter == NULL ||
+        NT_SUCCESS(DxgkRemapMemory(Allocation->Adapter, SystemMemory, Bytes)))
+    {
+        return SystemMemory;
+    }
+    DxgkpVidMmFreeBackingPages(SystemMemory, Bytes, Allocation->SysMemPagesMdl, Allocation->SysMemContiguousWc, Allocation->SysMemContiguousCached);
+    Allocation->SysMemPagesMdl = NULL;
+    Allocation->SysMemContiguousWc = FALSE;
+    Allocation->SysMemContiguousCached = FALSE;
+    Allocation->SysMem64KBacking = FALSE;
+    return NULL;
 }
 
 /*
@@ -1516,7 +1561,7 @@ DxgkpVidMmCreateSystemAllocation(
     Alloc->ExplicitResidencyNotification = AllocInfo->Flags.ExplicitResidencyNotification != 0;
     Alloc->Capture = AllocInfo->FlagsWddm2.Capture != 0;
     Alloc->Resident = FALSE;
-    Alloc->PhysicalAddress = MmGetPhysicalAddress(Alloc->SystemMemory);
+    Alloc->PhysicalAddress = DxgkGetDeviceAddress(Alloc->Adapter, Alloc->SystemMemory);
     Alloc->CpuAddress = Alloc->SystemMemory;
 
     if (AllocInfo->PrivateDriverDataSize != 0)
@@ -2456,6 +2501,7 @@ DxgkpVidMmAttachUserSystemBacking(
 {
     PMDL Mdl;
     PVOID SystemVa;
+    NTSTATUS Status;
 
     PAGED_CODE();
     ASSERT(AccessMode == KernelMode || AccessMode == UserMode);
@@ -2497,12 +2543,20 @@ DxgkpVidMmAttachUserSystemBacking(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    Status = DxgkRemapMemory(Allocation->Adapter, SystemVa, MmGetMdlByteCount(Mdl));
+    if (!NT_SUCCESS(Status))
+    {
+        MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+        return Status;
+    }
+
     DxgkpVidMmReleaseSystemBacking(Allocation);
     Allocation->SystemMemory = SystemVa;
     Allocation->SysMemMdl = Mdl;
     Allocation->CpuAddress = SystemVa;
     if (!Allocation->Resident)
-        Allocation->PhysicalAddress = MmGetPhysicalAddress(SystemVa);
+        Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, SystemVa);
 
     return STATUS_SUCCESS;
 }
@@ -4612,6 +4666,7 @@ DxgkpVidMmReleaseSystemBacking(
 {
     /* A dormant D3DKMTLock mapping must not outlive its backing pages. */
     (VOID)DxgkpVidMmUnmapUserMappings(Allocation, TRUE);
+    DxgkRemapRelease(Allocation->SystemMemory);
     Allocation->SysMem64KBacking = FALSE;
     if (Allocation->SysMemContiguousWc && Allocation->SystemMemory != NULL)
     {
@@ -6216,6 +6271,7 @@ DxgkVidMmInitializeAdapter(
 
         InitializeListHead(&Seg->AllocationList);
         RtlZeroMemory(&Seg->AllocationTree, sizeof(Seg->AllocationTree));
+        DxgkInitializeSegmentPower(&Seg->Power);
         ExInitializeFastMutex(&Seg->Lock);
 
         if (VidMmSegmentIsAperture(Seg))
@@ -6227,7 +6283,10 @@ DxgkVidMmInitializeAdapter(
                 goto FailSegmentInitialization;
             }
             RtlZeroMemory(Seg->DummyPageVa, PAGE_SIZE);
-            Seg->DummyPage = MmGetPhysicalAddress(Seg->DummyPageVa);
+            Status = DxgkRemapMemory(Adapter, Seg->DummyPageVa, PAGE_SIZE);
+            if (!NT_SUCCESS(Status))
+                goto FailSegmentInitialization;
+            Seg->DummyPage = DxgkGetDeviceAddress(Adapter, Seg->DummyPageVa);
         }
 
         /*
@@ -6285,7 +6344,10 @@ FailSegmentInitialization:
         PDXGKRNL_SEGMENT Seg = &Segments[i];
 
         if (Seg->DummyPageVa != NULL)
+        {
+            DxgkRemapRelease(Seg->DummyPageVa);
             MmFreeContiguousMemory(Seg->DummyPageVa);
+        }
         DxgkpVidMmFreeInvalidRanges(Seg);
         DxgkpVidMmFreeHostAperture(Seg);
     }
@@ -6711,6 +6773,7 @@ DxgkVidMmTeardownAdapter(
         }
         if (Seg->DummyPageVa != NULL)
         {
+            DxgkRemapRelease(Seg->DummyPageVa);
             MmFreeContiguousMemory(Seg->DummyPageVa);
             Seg->DummyPageVa = NULL;
             Seg->DummyPage.QuadPart = 0;
@@ -7176,7 +7239,7 @@ DxgkpVidMmCreateAllocationTracked(
 
         if (!Placed)
         {
-            Alloc->PhysicalAddress = MmGetPhysicalAddress(Alloc->SystemMemory);
+            Alloc->PhysicalAddress = DxgkGetDeviceAddress(Alloc->Adapter, Alloc->SystemMemory);
         }
 
         DPRINT("DxgkVidMmCreateAllocation: system backing at VA=%p "
@@ -8400,6 +8463,36 @@ DxgkpVidMmFlushRetiredDevice(
     }
 }
 
+/* A change of the monitor power lets the worker wait. A reset drains the counted workers first, so the worker waits uncounted. */
+static NTSTATUS
+DxgkpVidMmPassRetirementBoundary(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _Inout_ PBOOLEAN WorkerCounted)
+{
+    DXGK_VIDMM_WORKER_DRAIN_GATE Gate;
+    BOOLEAN Reopened = TRUE;
+
+    PAGED_CODE();
+    ASSERT(*WorkerCounted);
+    Gate.Lock = &DxgkVidMmDestroyBatchListLock;
+    Gate.ActiveWorkers = &Adapter->VidMmDestroyWorkerCount;
+    Gate.AdmissionBlocked = &Adapter->VidMmDestroyQueuesBlocked;
+    Gate.DrainedEvent = &Adapter->VidMmDestroyWorkersDrainedEvent;
+    while (!DxgkBeginKmdTransactionPastMonitorPower(Adapter))
+    {
+        if (!Reopened)
+            return STATUS_DEVICE_NOT_READY;
+        DxgkVidMmWorkerDrainCoreYield(&Gate);
+        *WorkerCounted = FALSE;
+        Reopened = DxgkGpuVaWaitForKmdResetBoundary(Adapter, NULL);
+        if (!DxgkVidMmWorkerDrainCoreReenter(&Gate))
+            return STATUS_DEVICE_NOT_READY;
+        *WorkerCounted = TRUE;
+    }
+    DxgkEndKmdTransaction(Adapter);
+    return STATUS_SUCCESS;
+}
+
 /* The caller has given its worker count back, so nobody who owns AdapterMutex waits for the batch. */
 static VOID
 DxgkpVidMmFinishRetirement(
@@ -8459,11 +8552,9 @@ DxgkpVidMmRetireBatch(
 
     /* Cross any enclosing reverse callback before touching page tables, then
      * leave the transaction available to the GPU completion/paging paths. */
-    if (!DxgkBeginKmdTransaction(Adapter))
-        Status = STATUS_DEVICE_NOT_READY;
-    else
+    Status = DxgkpVidMmPassRetirementBoundary(Adapter, &WorkerCounted);
+    if (NT_SUCCESS(Status))
     {
-        DxgkEndKmdTransaction(Adapter);
         for (Index = 0; Index < Batch->AllocationCount; ++Index)
         {
             Status = DxgkpVidMmWaitForAllocationReferences(
@@ -11168,7 +11259,6 @@ DxgkDestroyAllocation(
     return DxgkDestroyAllocationWithFlags(pDestroyAllocation, Flags);
 }
 
-/* The sources that primaries of Device in Resource or Handles belong to */
 static ULONG
 DxgkpVidMmPrimarySources(
     _In_ PDXGKRNL_DEVICE Device,
@@ -11460,6 +11550,7 @@ DxgkVidMmTryPlaceInSegment(
     ExAcquireFastMutex(&Segment->Lock);
     DxgkpVidMmInsertSegmentEntryLocked(Segment, Allocation);
     ExReleaseFastMutex(&Segment->Lock);
+    DxgkUseSegmentPower(Allocation->Adapter, &Segment->Power);
     DxgkpVidMmNotifyResidency(Allocation, TRUE);
 
     DPRINT("DxgkVidMmTryPlaceInSegment: alloc %p placed in seg %lu offset=0x%I64x\n",
@@ -11552,6 +11643,7 @@ DxgkpVidMmReleaseSegmentPlacement(
     ExAcquireFastMutex(&Segment->Lock);
     DxgkpVidMmRemoveSegmentEntryLocked(Segment, Allocation);
     ExReleaseFastMutex(&Segment->Lock);
+    DxgkReleaseSegmentPower(Adapter, &Segment->Power);
 
     /* dxgmms2 reclaims the space; dxgkrnl only reports that it is done. */
     VidMm = DxgkpVidMmOwner(Adapter);
@@ -11680,7 +11772,7 @@ DxgkpVidMmCommitPreparedEvictionOwned(
     }
 
     DxgkpVidMmReleaseSegmentPlacement(Allocation);
-    Allocation->PhysicalAddress = MmGetPhysicalAddress(Allocation->SystemMemory);
+    Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
     Allocation->ContentLost = FALSE;
     DPRINT("DxgkVidMmEvict: alloc %p evicted to VA=%p PA=0x%I64x\n", Allocation, Allocation->SystemMemory, Allocation->PhysicalAddress.QuadPart);
 }
@@ -12512,16 +12604,15 @@ DxgkVidMmReleaseAllDeviceResidencyReferences(
     KeReleaseMutex(&Allocation->ResidencyLock, FALSE);
 }
 
-NTSTATUS
-DxgkVidMmEvict(
-    _In_ PDXGKVMM_ALLOCATION Allocation)
+static NTSTATUS
+DxgkpVidMmEvictAllocation(
+    _In_ PDXGKVMM_ALLOCATION Allocation,
+    _In_ BOOLEAN AllowDestroying)
 {
     ULONG OwnerToken;
     NTSTATUS Status;
 
-    if (Allocation == NULL)
-        return STATUS_INVALID_PARAMETER;
-    Status = DxgkpVidMmBeginResidencyTransaction(Allocation, &OwnerToken);
+    Status = DxgkpVidMmBeginResidencyTransactionInternal(Allocation, &OwnerToken, AllowDestroying, FALSE);
     if (!NT_SUCCESS(Status))
         return Status;
     Status = DxgkpVidMmEvictOwned(Allocation);
@@ -12529,6 +12620,15 @@ DxgkVidMmEvict(
         DxgkpVidMmCompleteOfferedEvictionOwned(Allocation);
     DxgkpVidMmEndResidencyTransaction(Allocation, &OwnerToken);
     return Status;
+}
+
+NTSTATUS
+DxgkVidMmEvict(
+    _In_ PDXGKVMM_ALLOCATION Allocation)
+{
+    if (Allocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    return DxgkpVidMmEvictAllocation(Allocation, FALSE);
 }
 
 /*
@@ -12700,6 +12800,7 @@ DxgkpVidMmFreeRetiredBacking(
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     ASSERT(Retired != NULL);
 
+    DxgkRemapRelease(Retired->SystemMemory);
     if (Retired->SysMemContiguousWc && Retired->SystemMemory != NULL)
     {
         MmFreeContiguousMemorySpecifyCache(Retired->SystemMemory,
@@ -12936,7 +13037,7 @@ DxgkVidMmTryRenameForDiscard(
 
     Allocation->SystemMemory = NewSystemMemory;
     Allocation->CpuAddress = NewSystemMemory;
-    Allocation->PhysicalAddress = MmGetPhysicalAddress(NewSystemMemory);
+    Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, NewSystemMemory);
     KeReleaseMutex(&Allocation->ResidencyLock, FALSE);
 
     ExAcquireFastMutex(&Adapter->RetiredBackingLock);
@@ -13291,7 +13392,7 @@ DxgkVidMmReclaimReferencedAllocation3(
         }
         DxgkpVidMmPrepareBacking(Allocation, AllocSize);
         if (!Allocation->Resident)
-            Allocation->PhysicalAddress = MmGetPhysicalAddress(Allocation->SystemMemory);
+            Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
         if (Allocation->CpuVisible && Allocation->CpuAddress == NULL)
             Allocation->CpuAddress = Allocation->SystemMemory;
     }
@@ -13366,7 +13467,7 @@ DxgkVidMmReclaimReferencedAllocation(
         DxgkpVidMmPrepareBacking(Allocation, AllocSize);
         if (!Allocation->Resident)
             Allocation->PhysicalAddress =
-                MmGetPhysicalAddress(Allocation->SystemMemory);
+                DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
         if (Allocation->CpuVisible && Allocation->CpuAddress == NULL)
             Allocation->CpuAddress = Allocation->SystemMemory;
     }
@@ -13953,7 +14054,7 @@ DxgkpVidMmCompleteResidencyOwned(
         }
         DxgkpVidMmReleaseSegmentPlacement(Allocation);
         if (Allocation->SystemMemory != NULL)
-            Allocation->PhysicalAddress = MmGetPhysicalAddress(Allocation->SystemMemory);
+            Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
     }
     else
     {
@@ -14522,7 +14623,7 @@ DxgkpVidMmMakeResidentOwned(
                 if (Allocation->SystemMemory != NULL)
                 {
                     Allocation->PhysicalAddress =
-                        MmGetPhysicalAddress(Allocation->SystemMemory);
+                        DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
                 }
                 goto Cleanup;
             }
@@ -14611,7 +14712,7 @@ DxgkpVidMmMakeResidentOwned(
             if (Allocation->SystemMemory != NULL)
             {
                 Allocation->PhysicalAddress =
-                    MmGetPhysicalAddress(Allocation->SystemMemory);
+                    DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
             }
             goto Cleanup;
         }
@@ -14655,8 +14756,6 @@ DxgkVidMmMakeResident(
     }
     return Status;
 }
-
-/* MEMORY SWAPPING ************************************************************/
 
 static PDXGKVMM_ALLOCATION
 DxgkpVidMmLargestSwappedOut(
@@ -15401,7 +15500,7 @@ DxgkpVidMmRollbackMakeResidentBatchEntry(
         DxgkpVidMmReleaseSegmentPlacement(Allocation);
         if (Allocation->SystemMemory != NULL)
             Allocation->PhysicalAddress =
-                MmGetPhysicalAddress(Allocation->SystemMemory);
+                DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
     }
 }
 
@@ -16324,7 +16423,10 @@ DxgkpVidMmFillAperturePagingOperation(
         ADDRESS_AND_SIZE_TO_SPAN_PAGES(Allocation->SystemMemory,
                                        Allocation->Size);
     if (Map)
+    {
         Op->SourceMdl = Allocation->ApertureMdl;
+        Op->SourceMemory = Allocation->SystemMemory;
+    }
     else
         Op->DummyPage = Segment->DummyPage;
     return STATUS_SUCCESS;
@@ -16555,6 +16657,7 @@ DxgkVidMmMapPageTableSegment(
     Op.OffsetInPages = (SIZE_T)(Offset / PAGE_SIZE);
     Op.NumberOfPages = Size / PAGE_SIZE;
     Op.SourceMdl = Mdl;
+    Op.SourceMemory = KernelVa;
     Status = DxgkPagingExecuteSynchronous(Adapter, NULL, &Op);
     if (!NT_SUCCESS(Status))
     {
@@ -17009,6 +17112,12 @@ DxgkpVidMmSubmitTransferPagingPacket(
         }
     }
 
+    if (Adapter->Remap != NULL)
+    {
+        IoFreeMdl(Mdl);
+        return STATUS_NOT_SUPPORTED;
+    }
+
     RtlZeroMemory(&Op, sizeof(Op));
     Op.Type = DxgkPagingOpTransfer;
     Op.Allocation = Allocation;
@@ -17300,7 +17409,7 @@ DxgkpVidMmRecoverAllocationOwned(
         DxgkpVidMmReleaseSegmentPlacement(Allocation);
         Allocation->ContentLost = FALSE;
         if (Allocation->SystemMemory != NULL)
-            Allocation->PhysicalAddress = MmGetPhysicalAddress(Allocation->SystemMemory);
+            Allocation->PhysicalAddress = DxgkGetDeviceAddress(Allocation->Adapter, Allocation->SystemMemory);
         return Status;
     }
     if (Allocation->PersistentCpuMapping)
@@ -17386,13 +17495,11 @@ DxgkpVidMmPrepareForIdle(
             if (Resident)
             {
                 /* FIXME: CDD keeps painting through its pointer into the released placement of a PersistentCpuMapping allocation */
-                Status = DxgkVidMmEvict(Allocation);
+                Status = DxgkpVidMmEvictAllocation(Allocation, TRUE);
             }
             else if (ReleaseAperture)
             {
-                Status = DxgkpVidMmBeginResidencyTransaction(
-                             Allocation,
-                             &OwnerToken);
+                Status = DxgkpVidMmBeginResidencyTransactionInternal(Allocation, &OwnerToken, TRUE, FALSE);
                 if (NT_SUCCESS(Status))
                 {
                     Status = DxgkpVidMmReleaseApertureMapping(Allocation,
@@ -20223,13 +20330,17 @@ DxgkVidMmSubmitAperturePagingPacket(
     BuildArgs.DmaSize = (UINT)DmaBuffer->Capacity;
     if (Map)
     {
-        BuildArgs.Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT;
-        BuildArgs.MapApertureSegment.hDevice = Device->hMiniportDevice;
-        BuildArgs.MapApertureSegment.hAllocation = Allocation->MiniportHandle;
-        BuildArgs.MapApertureSegment.SegmentId = Allocation->SegmentId;
-        BuildArgs.MapApertureSegment.OffsetInPages = (SIZE_T)(Allocation->SegmentOffset / PAGE_SIZE);
-        BuildArgs.MapApertureSegment.NumberOfPages = NumberOfPages;
-        BuildArgs.MapApertureSegment.pMdl = Allocation->ApertureMdl;
+        DXGKRNL_PAGING_OP Op;
+
+        RtlZeroMemory(&Op, sizeof(Op));
+        Op.hMiniportDevice = Device->hMiniportDevice;
+        Op.hMiniportAllocation = Allocation->MiniportHandle;
+        Op.DestinationSegmentId = Allocation->SegmentId;
+        Op.OffsetInPages = (SIZE_T)(Allocation->SegmentOffset / PAGE_SIZE);
+        Op.NumberOfPages = NumberOfPages;
+        Op.SourceMdl = Allocation->ApertureMdl;
+        Op.SourceMemory = Allocation->SystemMemory;
+        DxgkPagingFillApertureMap(Adapter, &Op, &BuildArgs);
     }
     else
     {

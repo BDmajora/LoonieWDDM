@@ -9,6 +9,7 @@
 #include "gpu.h"
 #include <initguid.h>
 #include <d3d11.h>
+#include <d3d12.h>
 #include <dxgi1_6.h>
 
 #define BUFFERS 3
@@ -21,8 +22,12 @@ typedef struct _GAME
     DEVMODEW Mode;
     ID3D11Device *Device;
     ID3D11DeviceContext *Context;
+    ID3D12Device *Device12;
+    ID3D12CommandQueue *Queue;
     IDXGISwapChain3 *Chain;
     ULONG Frame;
+    BOOL Uses12;
+    BOOL Waits;
 } GAME;
 
 static void Pump(void)
@@ -49,6 +54,25 @@ static IDXGIAdapter1 *FindAdapter(IDXGIFactory2 *Factory, const GPU *Gpu)
     return NULL;
 }
 
+static HRESULT CreateQueue(GAME *Game, IDXGIAdapter1 *Adapter)
+{
+    PFN_D3D12_CREATE_DEVICE Create = (PFN_D3D12_CREATE_DEVICE)GetProcAddress(LoadLibraryW(L"d3d12.dll"), "D3D12CreateDevice");
+    D3D12_COMMAND_QUEUE_DESC Desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    HRESULT Result;
+
+    if (!Create)
+        return E_NOINTERFACE;
+    Result = Create((IUnknown *)Adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&Game->Device12);
+    if (FAILED(Result))
+        return Result;
+    return ID3D12Device_CreateCommandQueue(Game->Device12, &Desc, &IID_ID3D12CommandQueue, (void **)&Game->Queue);
+}
+
+static HRESULT RemovedReason(const GAME *Game)
+{
+    return Game->Uses12 ? ID3D12Device_GetDeviceRemovedReason(Game->Device12) : ID3D11Device_GetDeviceRemovedReason(Game->Device);
+}
+
 static BOOL CreateChain(GAME *Game, UINT Width, UINT Height, DXGI_FORMAT Format)
 {
     static const D3D_FEATURE_LEVEL Levels[] = {D3D_FEATURE_LEVEL_11_0};
@@ -64,8 +88,11 @@ static BOOL CreateChain(GAME *Game, UINT Width, UINT Height, DXGI_FORMAT Format)
     ok(Adapter != NULL, "The test GPU has no DXGI adapter\n");
     if (!Adapter)
         return FALSE;
-    Result = D3D11CreateDevice((IDXGIAdapter *)Adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, Levels, ARRAYSIZE(Levels), D3D11_SDK_VERSION,
-                               &Game->Device, NULL, &Game->Context);
+    if (Game->Uses12)
+        Result = CreateQueue(Game, Adapter);
+    else
+        Result = D3D11CreateDevice((IDXGIAdapter *)Adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, Levels, ARRAYSIZE(Levels), D3D11_SDK_VERSION,
+                                   &Game->Device, NULL, &Game->Context);
     ok(Result == S_OK, "Creating the device returned %08lx\n", Result);
     IDXGIAdapter1_Release(Adapter);
     if (Result != S_OK)
@@ -78,8 +105,8 @@ static BOOL CreateChain(GAME *Game, UINT Width, UINT Height, DXGI_FORMAT Format)
     Desc.BufferCount = BUFFERS;
     Desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     Desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    Desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    Result = IDXGIFactory2_CreateSwapChainForHwnd(Factory, (IUnknown *)Game->Device, Game->Window, &Desc, NULL, NULL, &Chain);
+    Desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | (Game->Waits ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
+    Result = IDXGIFactory2_CreateSwapChainForHwnd(Factory, Game->Uses12 ? (IUnknown *)Game->Queue : (IUnknown *)Game->Device, Game->Window, &Desc, NULL, NULL, &Chain);
     ok(Result == S_OK, "Creating the swap chain returned %08lx\n", Result);
     IDXGIFactory2_Release(Factory);
     if (Result != S_OK)
@@ -107,6 +134,10 @@ static void DestroyGame(GAME *Game)
         ID3D11DeviceContext_Release(Game->Context);
     if (Game->Device)
         ID3D11Device_Release(Game->Device);
+    if (Game->Queue)
+        ID3D12CommandQueue_Release(Game->Queue);
+    if (Game->Device12)
+        ID3D12Device_Release(Game->Device12);
     DestroyWindow(Game->Window);
 }
 
@@ -120,13 +151,16 @@ static void Draw(GAME *Game, UINT Interval, UINT Flags)
     Game->Frame++;
     Color[0] = (Game->Frame & 0xFF) / 255.0f;
     Color[1] = 0.5f;
-    Result = IDXGISwapChain3_GetBuffer(Game->Chain, 0, &IID_ID3D11Texture2D, (void **)&Buffer);
-    ok(Result == S_OK, "Frame %lu has no buffer: %08lx\n", Game->Frame, Result);
-    Result = ID3D11Device_CreateRenderTargetView(Game->Device, (ID3D11Resource *)Buffer, NULL, &View);
-    ok(Result == S_OK, "Frame %lu has no view: %08lx\n", Game->Frame, Result);
-    ID3D11DeviceContext_ClearRenderTargetView(Game->Context, View, Color);
-    ID3D11RenderTargetView_Release(View);
-    ID3D11Texture2D_Release(Buffer);
+    if (!Game->Uses12)
+    {
+        Result = IDXGISwapChain3_GetBuffer(Game->Chain, 0, &IID_ID3D11Texture2D, (void **)&Buffer);
+        ok(Result == S_OK, "Frame %lu has no buffer: %08lx\n", Game->Frame, Result);
+        Result = ID3D11Device_CreateRenderTargetView(Game->Device, (ID3D11Resource *)Buffer, NULL, &View);
+        ok(Result == S_OK, "Frame %lu has no view: %08lx\n", Game->Frame, Result);
+        ID3D11DeviceContext_ClearRenderTargetView(Game->Context, View, Color);
+        ID3D11RenderTargetView_Release(View);
+        ID3D11Texture2D_Release(Buffer);
+    }
     Result = IDXGISwapChain3_Present(Game->Chain, Interval, Flags);
     ok(Result == S_OK, "Presenting frame %lu returned %08lx\n", Game->Frame, Result);
     Pump();
@@ -240,8 +274,17 @@ static void CheckSteady(GAME *Game, const FLIPS *Flips, const char *When)
     ok(Flips->Elsewhere == 0, "%s: %lu flips on other monitors\n", When, Flips->Elsewhere);
     Result = IDXGISwapChain3_GetFullscreenState(Game->Chain, &FullScreen, NULL);
     ok(Result == S_OK && !FullScreen, "%s: full screen is %d: %08lx\n", When, FullScreen, Result);
-    Result = ID3D11Device_GetDeviceRemovedReason(Game->Device);
+    Result = RemovedReason(Game);
     ok(Result == S_OK, "%s: the device is lost: %08lx\n", When, Result);
+}
+
+/* The taskbar makes room for a window that covers its monitor */
+static void WaitForTaskbar(const GAME *Game)
+{
+    HWND Taskbar;
+
+    while ((Taskbar = FindTaskbar(Game->Mode.dmPosition)) == NULL || (GetWindowLongW(Taskbar, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        Pump();
 }
 
 static void test_window(GAME *Game)
@@ -251,12 +294,10 @@ static void test_window(GAME *Game)
     FLIPS Composed, Synced, Tearing, Newest;
     LONG64 First;
     ULONG Turn, Flip;
-    HWND Cover, Taskbar;
+    HWND Cover;
     CALLS Calls;
 
-    /* The taskbar of the new monitor goes below the game */
-    while ((Taskbar = FindTaskbar(Game->Mode.dmPosition)) == NULL || (GetWindowLongW(Taskbar, GWL_EXSTYLE) & WS_EX_TOPMOST))
-        Pump();
+    WaitForTaskbar(Game);
     Cover = CreateCover(Game);
     Run(Game, 1, 0, 20);
     Composed = Run(Game, 0, DXGI_PRESENT_ALLOW_TEARING, 40);
@@ -286,7 +327,6 @@ static void test_window(GAME *Game)
             ok(Tearing.Immediate >= 38, "%lu of 40 frames with tearing are immediate flips\n", Tearing.Immediate);
         }
 
-        /* The covering window appears although the game presents nothing */
         First = GpuMark(Game->Gpu);
         Cover = CreateCover(Game);
         if (Direct)
@@ -311,7 +351,6 @@ static void test_full_screen(GAME *Game)
     HRESULT Result;
     FLIPS Flips;
 
-    /* The second time the game leaves with frames still waiting for a blank */
     for (Leaving = 0; Leaving < 2; Leaving++)
     {
         SetFullScreen(Game, TRUE);
@@ -322,15 +361,15 @@ static void test_full_screen(GAME *Game)
         if (Leaving == 0)
         {
             Flips = Run(Game, 0, 0, 200);
-            /* From WDDM 2.4 on Windows 11 composes the full-screen game as if it were borderless */
-            Composed = !is_reactos() && Game->Gpu->DriverVersion >= KMT_DRIVERVERSION_WDDM_2_4;
+            /* Windows 11 composes the full-screen game as if it were borderless from WDDM 2.4 on, with Direct3D 12 always */
+            Composed = Game->Uses12 || (!is_reactos() && Game->Gpu->DriverVersion >= KMT_DRIVERVERSION_WDDM_2_4);
             ok(Composed ? Flips.Immediate == 0 : Flips.Immediate >= 190, "%lu of 200 frames at interval 0 are immediate flips\n", Flips.Immediate);
             ok(Composed || Flips.Blanks < Flips.Immediate / 2, "%lu blanks pass during %lu immediate flips\n", Flips.Blanks, Flips.Immediate);
             Result = IDXGISwapChain3_Present(Game->Chain, 0, DXGI_PRESENT_ALLOW_TEARING);
             ok(Result == DXGI_ERROR_INVALID_CALL, "A tearing present in full screen returned %08lx\n", Result);
         }
         SetFullScreen(Game, FALSE);
-        Result = ID3D11Device_GetDeviceRemovedReason(Game->Device);
+        Result = RemovedReason(Game);
         ok(Result == S_OK, "The device is lost after full screen %lu: %08lx\n", Leaving, Result);
     }
 }
@@ -390,7 +429,6 @@ static void SetMainMonitor(const WCHAR *Name)
     Pump();
 }
 
-/* A window on another monitor goes on although a game has the main one to itself */
 START_TEST(neighbours)
 {
     static const COLORREF Color = RGB(20, 40, 20);
@@ -456,6 +494,15 @@ START_TEST(neighbours)
                 Frame += Calls.Records[Flip].Ddi == TestGpuNotifyVSync && Calls.Records[Flip].Arguments[0] == Neighbour.Head;
             FreeCalls(&Calls);
             trace("20 frames on the other monitor take %lu of its blanks\n", Frame);
+
+            Run(&Neighbour, 1, 0, 10);
+            Flips = Run(&Neighbour, 1, 0, 20);
+            ok(Flips.Total != 0, "The other monitor shows no frame of its window\n");
+            ok(Flips.Elsewhere == 0, "20 frames on the other monitor flip the main monitor %lu times\n", Flips.Elsewhere);
+            Run(&Game, 1, 0, 10);
+            Flips = Run(&Game, 1, 0, 20);
+            ok(Flips.Total != 0, "The main monitor shows no frame of the game\n");
+            ok(Flips.Elsewhere == 0, "20 frames on the main monitor flip the other monitor %lu times\n", Flips.Elsewhere);
         }
         DestroyGame(&Neighbour);
         DestroyGame(&Game);
@@ -596,4 +643,337 @@ START_TEST(hdrgame)
     Error = SetHdr(&Gpu, 1, FALSE);
     ok(Error == ERROR_SUCCESS, "Turning HDR off returned %ld\n", Error);
     GpuClose(&Gpu);
+}
+
+static void CheckGameRamp(const GAME *Game, LONG64 First, D3DDDI_GAMMARAMP_TYPE ExpectedType, ULONG64 ExpectedSize, ULONG64 Expected, const char *Name, const char *When)
+{
+    CALLS Calls = GpuCalls(Game->Gpu, First);
+    ULONG64 Type = 0, Size = 0, Value = 0;
+    ULONG Index, Count = 0;
+
+    for (Index = 0; Index < Calls.Count; Index++)
+    {
+        const TESTGPU_TRACE_RECORD *Record = &Calls.Records[Index];
+
+        if ((Record->Ddi != TestGpuUpdateActiveVidPnPresentPath && Record->Ddi != TestGpuSetTargetGamma) || Record->Arguments[0] != Game->Head)
+            continue;
+        Count++;
+        Type = Record->Arguments[2];
+        Size = Record->Arguments[3];
+        Value = Record->Arguments[4];
+    }
+    FreeCalls(&Calls);
+    ok(Count != 0, "%s, %s: the driver has no ramp\n", Name, When);
+    ok(Type == ExpectedType && Size == ExpectedSize && Value == Expected,
+       "%s, %s: the driver has a ramp of type %I64u and %I64u bytes with %I64x instead of %u, %I64u and %I64x\n",
+       Name, When, Type, Size, Value, ExpectedType, ExpectedSize, Expected);
+}
+
+static void SetGamma(GAME *Game, float Slope, const char *Name)
+{
+    static DXGI_GAMMA_CONTROL Control;
+    DXGI_GAMMA_CONTROL_CAPABILITIES Caps;
+    IDXGIOutput *Output = NULL;
+    HRESULT Result;
+    ULONG Index;
+
+    Result = IDXGISwapChain3_GetFullscreenState(Game->Chain, NULL, &Output);
+    ok(Result == S_OK && Output != NULL, "%s: a full-screen game has no output: %08lx\n", Name, Result);
+    if (Output == NULL)
+        return;
+    Result = IDXGIOutput_GetGammaControlCapabilities(Output, &Caps);
+    ok(Result == S_OK && Caps.NumGammaControlPoints == 256, "%s: %u points of gamma: %08lx\n", Name, Caps.NumGammaControlPoints, Result);
+    Control.Scale.Red = Control.Scale.Green = Control.Scale.Blue = 1;
+    for (Index = 0; Index < ARRAYSIZE(Control.GammaCurve); Index++)
+        Control.GammaCurve[Index].Red = Control.GammaCurve[Index].Green = Control.GammaCurve[Index].Blue = min(Index * Slope / 255, 1);
+    Result = IDXGIOutput_SetGammaControl(Output, &Control);
+    ok(Result == S_OK, "%s: setting the gamma returned %08lx\n", Name, Result);
+    IDXGIOutput_Release(Output);
+}
+
+START_TEST(gamegamma)
+{
+    static const struct {const char *Name; DXGI_FORMAT Format; DXGI_COLOR_SPACE_TYPE Space;} Kinds[] =
+    {
+        {"8 bits", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709},
+        {"HDR10", DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020},
+    };
+    static const COLORREF Color = RGB(20, 60, 20);
+    HRESULT Result;
+    LONG64 First;
+    ULONG Kind;
+    GAME Game;
+    GPU Gpu;
+
+    if (!OpenHead(&Gpu))
+        return;
+    Connect(&Gpu, 0);
+    WaitForPicture(&Gpu, 0);
+    for (Kind = 0; GpuMap(&Gpu) && Kind < ARRAYSIZE(Kinds); Kind++)
+    {
+        const char *Name = Kinds[Kind].Name;
+
+        ZeroMemory(&Game, sizeof(Game));
+        Game.Gpu = &Gpu;
+        Game.Window = CoverMonitor(&Gpu, 0, &Color, &Game.Mode);
+        if (!CreateChain(&Game, Game.Mode.dmPelsWidth, Game.Mode.dmPelsHeight, Kinds[Kind].Format))
+            break;
+        Result = IDXGISwapChain3_SetColorSpace1(Game.Chain, Kinds[Kind].Space);
+        ok(Result == S_OK, "%s: setting the color space returned %08lx\n", Name, Result);
+        SetFullScreen(&Game, TRUE);
+        First = GpuMark(&Gpu);
+        SetGamma(&Game, 0.5f, Name);
+        Run(&Game, 1, 0, 20);
+        CheckGameRamp(&Game, First, D3DDDI_GAMMARAMP_DXGI_1, sizeof(D3DDDI_GAMMA_RAMP_DXGI_1), 0x3f8000003f800000, Name, "half");
+        First = GpuMark(&Gpu);
+        SetGamma(&Game, 0.25f, Name);
+        Run(&Game, 1, 0, 20);
+        CheckGameRamp(&Game, First, D3DDDI_GAMMARAMP_DXGI_1, sizeof(D3DDDI_GAMMA_RAMP_DXGI_1), 0x3f0080813f800000, Name, "a quarter");
+        First = GpuMark(&Gpu);
+        Result = IDXGISwapChain3_SetFullscreenState(Game.Chain, FALSE, NULL);
+        ok(Result == S_OK, "%s: leaving full screen returned %08lx\n", Name, Result);
+        CheckGameRamp(&Game, First, D3DDDI_GAMMARAMP_RGB256x3x16, sizeof(D3DDDI_GAMMA_RAMP_RGB256x3x16), 0x8080, Name, "back in a window");
+        DestroyGame(&Game);
+    }
+    GpuClose(&Gpu);
+}
+
+START_TEST(game12)
+{
+    static const COLORREF Color = RGB(60, 20, 20);
+    GAME Game;
+    GPU Gpu;
+
+    if (!OpenHead(&Gpu))
+        return;
+    Connect(&Gpu, 0);
+    WaitForPicture(&Gpu, 0);
+    ZeroMemory(&Game, sizeof(Game));
+    Game.Gpu = &Gpu;
+    Game.Uses12 = TRUE;
+    Game.Window = CoverMonitor(&Gpu, 0, &Color, &Game.Mode);
+    if (GpuMap(&Gpu) && CreateChain(&Game, Game.Mode.dmPelsWidth, Game.Mode.dmPelsHeight, DXGI_FORMAT_B8G8R8A8_UNORM))
+    {
+        test_window(&Game);
+        test_full_screen(&Game);
+    }
+    DestroyGame(&Game);
+    GpuClose(&Gpu);
+}
+
+static void TestFormats(BOOL Uses12)
+{
+    static const struct {const char *Name; DXGI_FORMAT Format; DXGI_COLOR_SPACE_TYPE Space; BOOL Direct;} Kinds[] =
+    {
+        {"BGRA", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, TRUE},
+        {"RGBA", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, TRUE},
+        {"10 bits", DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, TRUE},
+        {"FP16", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, TRUE},
+        {"HDR10", DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, FALSE},
+    };
+    static const COLORREF Color = RGB(60, 20, 40);
+    BOOL Direct;
+    FLIPS Flips;
+    HRESULT Result;
+    ULONG Kind;
+    GAME Game;
+    GPU Gpu;
+
+    if (!OpenHead(&Gpu))
+        return;
+    Connect(&Gpu, 0);
+    WaitForPicture(&Gpu, 0);
+    for (Kind = 0; GpuMap(&Gpu) && Kind < ARRAYSIZE(Kinds); Kind++)
+    {
+        const char *Name = Kinds[Kind].Name;
+
+        ZeroMemory(&Game, sizeof(Game));
+        Game.Gpu = &Gpu;
+        Game.Uses12 = Uses12;
+        Game.Window = CoverMonitor(&Gpu, 0, &Color, &Game.Mode);
+        if (!CreateChain(&Game, Game.Mode.dmPelsWidth, Game.Mode.dmPelsHeight, Kinds[Kind].Format))
+            break;
+        Result = IDXGISwapChain3_SetColorSpace1(Game.Chain, Kinds[Kind].Space);
+        ok(Result == S_OK, "%s: setting the color space returned %08lx\n", Name, Result);
+        Direct = is_reactos() && Kinds[Kind].Direct;
+        WaitForTaskbar(&Game);
+        Run(&Game, 1, 0, 30);
+        Flips = Run(&Game, 0, DXGI_PRESENT_ALLOW_TEARING, 40);
+        CheckSteady(&Game, &Flips, Name);
+        ok(Direct ? Flips.Immediate >= 38 : Flips.Immediate == 0, "%s with Direct3D %u: %lu of 40 frames with tearing are immediate flips\n",
+           Name, Uses12 ? 12 : 11, Flips.Immediate);
+        DestroyGame(&Game);
+    }
+    GpuClose(&Gpu);
+}
+
+START_TEST(gameformats)
+{
+    TestFormats(FALSE);
+}
+
+START_TEST(game12formats)
+{
+    TestFormats(TRUE);
+}
+
+static ULONG CountFlips(const GAME *Game, LONG64 First)
+{
+    CALLS Calls = GpuCalls(Game->Gpu, First);
+    ULONG Index, Count = 0;
+
+    for (Index = 0; Index < Calls.Count; Index++)
+        Count += Calls.Records[Index].Ddi == TestGpuSetVidPnSourceAddressMpo3 && Calls.Records[Index].Arguments[0] == Game->Head;
+    FreeCalls(&Calls);
+    return Count;
+}
+
+/* Every frame presented so far is on the monitor afterwards */
+static void Settle(const GAME *Game)
+{
+    IDXGIOutput *Output = NULL;
+    HRESULT Result = IDXGISwapChain3_GetContainingOutput(Game->Chain, &Output);
+    ULONG Index;
+
+    ok(Result == S_OK && Output != NULL, "The game is on no output: %08lx\n", Result);
+    for (Index = 0; Output != NULL && Index < 20; Index++)
+        IDXGIOutput_WaitForVBlank(Output);
+    if (Output != NULL)
+        IDXGIOutput_Release(Output);
+}
+
+/* A game that waits for its turn draws at most the allowed frames ahead of the monitor */
+static void CheckLatency(GAME *Game, HANDLE Turn, UINT Allowed, BOOL Direct, const char *When)
+{
+    ULONG Index, Known = 0, Ahead[8] = {0}, Waiting[8] = {0};
+    LONG64 First;
+    LONG Unshown;
+    DXGI_FRAME_STATISTICS Statistics = {0};
+    UINT Last, Behind, Most = 0;
+    LARGE_INTEGER Start, End, Frequency;
+    HRESULT Result;
+
+    Result = IDXGISwapChain3_SetMaximumFrameLatency(Game->Chain, Allowed);
+    ok(Result == S_OK, "%s: allowing %u frames returned %08lx\n", When, Allowed, Result);
+    for (Index = 0; Index < 20; Index++)
+    {
+        WaitForSingleObject(Turn, INFINITE);
+        Draw(Game, 1, 0);
+    }
+    Settle(Game);
+    QueryPerformanceFrequency(&Frequency);
+    QueryPerformanceCounter(&Start);
+    First = GpuMark(Game->Gpu);
+    for (Index = 0; Index < 60; Index++)
+    {
+        WaitForSingleObject(Turn, INFINITE);
+        Unshown = Index - CountFlips(Game, First);
+        Waiting[max(min(Unshown, 7), 0)]++;
+        Result = IDXGISwapChain3_GetLastPresentCount(Game->Chain, &Last);
+        ok(Result == S_OK, "%s: the last present count returned %08lx\n", When, Result);
+        if (IDXGISwapChain3_GetFrameStatistics(Game->Chain, &Statistics) == S_OK)
+        {
+            Behind = Last - Statistics.PresentCount;
+            Known++;
+            Most = max(Most, Behind);
+            Ahead[min(Behind, ARRAYSIZE(Ahead) - 1)]++;
+        }
+        Draw(Game, 1, 0);
+    }
+    QueryPerformanceCounter(&End);
+    trace("%s, %u allowed: %I64d us, %lu known, %lu %lu %lu %lu %lu %lu %lu %lu\n", When, Allowed,
+          (End.QuadPart - Start.QuadPart) * 1000000 / Frequency.QuadPart, Known, Ahead[0], Ahead[1], Ahead[2], Ahead[3], Ahead[4], Ahead[5],
+          Ahead[6], Ahead[7]);
+    trace("%s, %u allowed: no flip yet: %lu %lu %lu %lu %lu %lu %lu %lu\n", When, Allowed, Waiting[0], Waiting[1], Waiting[2], Waiting[3],
+          Waiting[4], Waiting[5], Waiting[6], Waiting[7]);
+    trace("%s: refresh %u of %u at %I64d, now %I64d\n", When, Statistics.PresentRefreshCount, Statistics.SyncRefreshCount,
+          Statistics.SyncQPCTime.QuadPart, End.QuadPart);
+    /* Windows counts next to no refreshes of the test GPU, and shows none of them to a game */
+    ok(Statistics.SyncRefreshCount != 0 || !is_reactos(), "%s: the game sees no refreshes\n", When);
+    /* The last frame may be on its way to the driver. On Windows the compositor shows the frames */
+    if (is_reactos() && Direct)
+        ok(Waiting[Allowed + 1] + Waiting[Allowed + 2] + Waiting[Allowed + 3] == 0,
+           "%s, %u allowed: %lu, %lu and %lu times more frames wait for the monitor\n", When, Allowed, Waiting[Allowed + 1],
+           Waiting[Allowed + 2], Waiting[Allowed + 3]);
+}
+
+static D3DKMT_PRESENT_STATS_DWM CompositorStats(D3DKMT_HANDLE Device, ULONG Head)
+{
+    D3DKMT_GETDEVICESTATE Args = {.hDevice = Device, .StateType = D3DKMT_DEVICESTATE_PRESENT_DWM};
+    NTSTATUS Status;
+
+    Args.PresentStateDWM.VidPnSourceId = Head;
+    Status = D3DKMTGetDeviceState(&Args);
+    ok(Status == STATUS_SUCCESS, "The present statistics for a compositor returned %08lx\n", Status);
+    return Args.PresentStateDWM.PresentStatsDWM;
+}
+
+/* A device that presents nothing reads the refreshes of the monitor all the same */
+static void CheckRefreshClock(GAME *Game)
+{
+    D3DKMT_CREATEDEVICE Create = {.hAdapter = Game->Gpu->Adapter};
+    D3DKMT_PRESENT_STATS_DWM First, Second;
+    D3DKMT_DESTROYDEVICE Destroy;
+    NTSTATUS Status;
+
+    Status = D3DKMTCreateDevice(&Create);
+    ok(Status == STATUS_SUCCESS, "Creating a second device returned %08lx\n", Status);
+    First = CompositorStats(Create.hDevice, Game->Head);
+    Run(Game, 1, 0, 20);
+    Second = CompositorStats(Create.hDevice, Game->Head);
+    ok(Second.PresentCount == 0 && Second.PresentRefreshCount == 0, "A second device: present %u refresh %u\n", Second.PresentCount,
+       Second.PresentRefreshCount);
+    ok(First.SyncRefreshCount != 0 && Second.SyncRefreshCount - First.SyncRefreshCount >= (is_reactos() ? 10 : 1) &&
+       Second.SyncQPCTime.QuadPart > First.SyncQPCTime.QuadPart,
+       "20 frames take the count from %u to %u and the time from %I64d to %I64d\n", First.SyncRefreshCount, Second.SyncRefreshCount,
+       First.SyncQPCTime.QuadPart, Second.SyncQPCTime.QuadPart);
+    Destroy.hDevice = Create.hDevice;
+    D3DKMTDestroyDevice(&Destroy);
+}
+
+static void TestLatency(BOOL Uses12)
+{
+    static const COLORREF Color = RGB(20, 40, 20);
+    HANDLE Turn;
+    UINT Allowed;
+    HWND Cover;
+    GAME Game;
+    GPU Gpu;
+
+    if (!OpenHead(&Gpu))
+        return;
+    Connect(&Gpu, 0);
+    WaitForPicture(&Gpu, 0);
+    ZeroMemory(&Game, sizeof(Game));
+    Game.Gpu = &Gpu;
+    Game.Uses12 = Uses12;
+    Game.Waits = TRUE;
+    Game.Window = CoverMonitor(&Gpu, 0, &Color, &Game.Mode);
+    if (GpuMap(&Gpu) && CreateChain(&Game, Game.Mode.dmPelsWidth, Game.Mode.dmPelsHeight, DXGI_FORMAT_B8G8R8A8_UNORM))
+    {
+        Turn = IDXGISwapChain3_GetFrameLatencyWaitableObject(Game.Chain);
+        ok(Turn != NULL, "The game cannot wait for its turn\n");
+        WaitForTaskbar(&Game);
+        CheckRefreshClock(&Game);
+        for (Allowed = 1; Turn && Allowed <= 2; Allowed++)
+        {
+            CheckLatency(&Game, Turn, Allowed, TRUE, "borderless");
+            Cover = CreateCover(&Game);
+            CheckLatency(&Game, Turn, Allowed, FALSE, "covered");
+            DestroyWindow(Cover);
+        }
+        CloseHandle(Turn);
+    }
+    DestroyGame(&Game);
+    GpuClose(&Gpu);
+}
+
+START_TEST(latency)
+{
+    TestLatency(FALSE);
+}
+
+START_TEST(latency12)
+{
+    TestLatency(TRUE);
 }

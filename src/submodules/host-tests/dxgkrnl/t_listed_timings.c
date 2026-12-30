@@ -41,7 +41,6 @@ static VOID Detail(UCHAR *D, ULONG Width, ULONG Height, ULONG Rate, BOOLEAN Inte
     D[17] = Interlaced ? 0x80 : 0;
 }
 
-/* A 1920x1080 monitor that prefers 60 Hz and lists FastRate at Place */
 static VOID BuildMonitor(PLACE Place, ULONG FastRate)
 {
     static const UCHAR Header[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
@@ -123,7 +122,6 @@ main(void)
         Preferred = DxgkVidPnQueryTargetMonitorPreferredTiming(VidPn, TARGET);
         HOST_CHECK(Preferred != NULL && Preferred->ActiveSize.cx == 1920 && DxgkpRoundedRate(&Preferred->VSyncFreq) == 60);
 
-        /* Another monitor on the same output */
         BuildMonitor(BaseBlock, 75);
         HOST_CHECK(DxgkpAddEdidPreferredModes(VidPn, TARGET, Edid) == STATUS_SUCCESS);
         Rate = StartRate(VidPn, Offered, RTL_NUMBER_OF(Offered));

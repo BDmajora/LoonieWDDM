@@ -291,6 +291,7 @@ GpuVaFreeRange(
     if (Range->Binding != NULL)
         GpuVaDereferenceBinding(Range->Binding);
     ASSERT(!Range->Gap.Linked);
+    DxgkRemapRelease(Range);
     ExFreePoolWithTag(Range, TAG_DXGK_GPUVA);
 }
 
@@ -1648,6 +1649,11 @@ GpuVaAllocPageTable(
      * walker observes cached CPU_VIRTUAL updates. */
     CacheType = Adapter->GpuMmuCaps.CachedPageTables ? MmCached : MmNonCached;
     Table->KernelVa = MmAllocateContiguousMemorySpecifyCache(TableBytes, LowestAddress, HighestAddress, BoundaryAddress, CacheType);
+    if (Table->KernelVa != NULL && !NT_SUCCESS(DxgkRemapMemory(Adapter, Table->KernelVa, TableBytes)))
+    {
+        MmFreeContiguousMemorySpecifyCache(Table->KernelVa, TableBytes, CacheType);
+        Table->KernelVa = NULL;
+    }
     if (Table->KernelVa == NULL)
     {
         ExFreePoolWithTag(Table, TAG_DXGK_GPUVA_PT);
@@ -1662,6 +1668,7 @@ GpuVaAllocPageTable(
                          TAG_DXGK_GPUVA_PT);
     if (Table->Entries == NULL)
     {
+        DxgkRemapRelease(Table->KernelVa);
         MmFreeContiguousMemorySpecifyCache(Table->KernelVa,
                                             TableBytes,
                                             CacheType);
@@ -1680,6 +1687,7 @@ GpuVaAllocPageTable(
         if (Table->Children == NULL)
         {
             ExFreePoolWithTag(Table->Entries, TAG_DXGK_GPUVA_PT);
+            DxgkRemapRelease(Table->KernelVa);
             MmFreeContiguousMemorySpecifyCache(Table->KernelVa, TableBytes, CacheType);
             ExFreePoolWithTag(Table, TAG_DXGK_GPUVA_PT);
             return NULL;
@@ -1693,7 +1701,7 @@ GpuVaAllocPageTable(
     Table->Level = Level;
     Table->CoverageBase = CoverageBase;
     Table->CacheType = CacheType;
-    Table->Physical = MmGetPhysicalAddress(Table->KernelVa);
+    Table->Physical = DxgkGetDeviceAddress(Adapter, Table->KernelVa);
     Table->InitialUpdatePending = TRUE;
     Table->Parent = Parent;
     Table->ParentIndex = ParentIndex;
@@ -1891,10 +1899,12 @@ GpuVaFreePageTables(
         {
             if (!HostApertureMapped)
                 MmUnmapIoSpace(Table->KernelVa, Table->Bytes);
+            DxgkRemapRelease(Table->ShadowVa);
             MmFreeContiguousMemorySpecifyCache(Table->ShadowVa, Table->Bytes, Table->CacheType);
         }
         else
         {
+            DxgkRemapRelease(Table->KernelVa);
             MmFreeContiguousMemorySpecifyCache(Table->KernelVa, Table->Bytes, Table->CacheType);
         }
         ExFreePoolWithTag(Table, TAG_DXGK_GPUVA_PT);
@@ -3575,8 +3585,8 @@ GpuVaAllocationPageAddress(
         {
             if (Allocation->SystemMemory == NULL)
                 return FALSE;
-            Physical = MmGetPhysicalAddress(
-                           (PUCHAR)Allocation->SystemMemory + Offset);
+            Physical = DxgkGetDeviceAddress(
+                           Adapter, (PUCHAR)Allocation->SystemMemory + Offset);
             if (Physical.QuadPart == 0)
                 return FALSE;
             *PageAddress = GpuVaPteAddress(
@@ -3590,7 +3600,7 @@ GpuVaAllocationPageAddress(
     }
 
     if (Allocation->SystemMemory != NULL)
-        Physical = MmGetPhysicalAddress((PUCHAR)Allocation->SystemMemory + Offset);
+        Physical = DxgkGetDeviceAddress(Allocation->Adapter, (PUCHAR)Allocation->SystemMemory + Offset);
     else if (Allocation->Resident &&
              Allocation->PhysicalAddress.QuadPart != 0)
         Physical.QuadPart = Allocation->PhysicalAddress.QuadPart + (LONGLONG)Offset;
@@ -4855,7 +4865,9 @@ GpuVaMapPageList(
             Process->Adapter->GpuMmuCaps.CacheCoherentMemorySupported ? 1 : 0;
         Leaf->Entries[Index].Segment = 0;
         Leaf->Entries[Index].PageAddress =
-            GpuVaPteAddress((ULONGLONG)Pfns[Offset >> PAGE_SHIFT] << PAGE_SHIFT);
+            GpuVaPteAddress(Process->Adapter->Remap != NULL ?
+                            (ULONGLONG)DxgkGetDeviceAddress(Process->Adapter, (PUCHAR)PAGE_ALIGN(MmGetMdlVirtualAddress(Mdl)) + Offset).QuadPart :
+                            (ULONGLONG)Pfns[Offset >> PAGE_SHIFT] << PAGE_SHIFT);
         Status = GpuVaNotifyPageTableUpdate(Process, Leaf, Index, 1, Address + Offset);
     }
     if (!NT_SUCCESS(Status))
@@ -5070,7 +5082,7 @@ DxgkGpuVaInitializePageTablePool(
 
         Status = GpuVaMapSegmentWindow(PagingProcess,
                                        0,
-                                       (ULONGLONG)MmGetPhysicalAddress(Adapter->HwQueueMemory).QuadPart,
+                                       (ULONGLONG)DxgkGetDeviceAddress(Adapter, Adapter->HwQueueMemory).QuadPart,
                                        Bytes,
                                        (Bytes + GPUVA_RESERVATION_ALIGNMENT - 1) & ~(GPUVA_RESERVATION_ALIGNMENT - 1),
                                        &Adapter->HwQueueMemoryGpuVa);
@@ -5852,7 +5864,22 @@ DxgkGpuVaMapFencePage(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    Physical = MmGetPhysicalAddress(KernelVa);
+    /* Cards share fence pages, so every view has an address of its own */
+    if (Adapter->Remap != NULL)
+    {
+        Status = DxgkRemapPages(Adapter, Range, NULL, (PFN_NUMBER)(MmGetPhysicalAddress(KernelVa).QuadPart >> PAGE_SHIFT), 1);
+        if (!NT_SUCCESS(Status))
+        {
+            ExReleaseFastMutex(&Process->GpuVaLock);
+            GpuVaFreeRange(Range);
+            return Status;
+        }
+        Physical = DxgkGetDeviceAddress(Adapter, Range);
+    }
+    else
+    {
+        Physical = MmGetPhysicalAddress(KernelVa);
+    }
     RtlZeroMemory(&Pte, sizeof(Pte));
     Pte.Valid = 1;
     Pte.CacheCoherent =
@@ -5916,6 +5943,7 @@ DxgkGpuVaUnmapFencePage(
 {
     PDXGKRNL_GPUVA_RANGE Range;
     BOOLEAN Unmapped = FALSE;
+    NTSTATUS Status;
 
     if (Process == NULL || Address == 0)
         return STATUS_INVALID_PARAMETER;
@@ -5930,7 +5958,6 @@ DxgkGpuVaUnmapFencePage(
         Range->Protection.SystemUseOnly)
     {
         GpuVaRemoveRange(Process, Range);
-        GpuVaFreeRange(Range);
         Process->GpuVaTotalReserved -= min(GPUVA_PAGE_SIZE, Process->GpuVaTotalReserved);
         Process->GpuVaTotalMapped -= min(GPUVA_PAGE_SIZE, Process->GpuVaTotalMapped);
         GpuVaClearPteSpan(Process, Address, GPUVA_PAGE_SIZE);
@@ -5945,7 +5972,9 @@ DxgkGpuVaUnmapFencePage(
      * GpuVaClearPteSpan only records the invalidation while GpuVaLock is held.
      * Flush after dropping the lock, before sync.c frees the fence page.
      */
-    return DxgkGpuVaFlushPageTableUpdates(Process);
+    Status = DxgkGpuVaFlushPageTableUpdates(Process);
+    GpuVaFreeRange(Range);
+    return Status;
 }
 
 static VOID

@@ -51,6 +51,7 @@
 
 /* dxgkrnl_private.h includes NDEBUG, <debug.h>, and "debug.h" via PCH. */
 #include "dxgkrnl_private.h"
+#include "rebar_core.h"
 #include "vidmm.h"
 #include "init_data_core.h"
 #include "gpuva_core.h"
@@ -345,6 +346,7 @@ static VOID
 DxgkpReleaseAdapterResources(
     _In_ PDXGKRNL_ADAPTER Adapter)
 {
+    DxgkRemapStop(Adapter);
     if (Adapter->AllocatedResources != NULL)
     {
         ExFreePoolWithTag(Adapter->AllocatedResources, TAG_DXGK_RESOURCES);
@@ -3609,7 +3611,10 @@ DxgkAllocateDmaBufferWithPrivateData(
     DmaBuffer->SubmissionEndOffset = Capacity;
     DmaBuffer->SegmentSet = 0;
     DmaBuffer->SegmentId = 0;
-    DmaBuffer->SegmentAddress = MmGetPhysicalAddress(DmaBuffer->VirtualAddress);
+    Status = DxgkRemapMemory(Adapter, DmaBuffer->VirtualAddress, Capacity);
+    if (!NT_SUCCESS(Status))
+        goto FreeBuffer;
+    DmaBuffer->SegmentAddress = DxgkGetDeviceAddress(Adapter, DmaBuffer->VirtualAddress);
     DmaBuffer->BackingKind = DxgkDmaBackingContiguousMemory;
 
     /* Establish a clean baseline before a cached DMA buffer can contain
@@ -3617,16 +3622,18 @@ DxgkAllocateDmaBufferWithPrivateData(
      * submissions only need to clean their declared CPU-written prefix. */
     Status = DxgkFlushDmaBufferForSubmission(DmaBuffer);
     if (!NT_SUCCESS(Status))
-    {
-        if (DmaBuffer->PrivateData != NULL)
-            ExFreePoolWithTag(DmaBuffer->PrivateData, TAG_DXGK_SUBMITDMA);
-        MmFreeContiguousMemory(DmaBuffer->VirtualAddress);
-        ExFreePoolWithTag(DmaBuffer, TAG_DXGK_SUBMITDMA);
-        return Status;
-    }
+        goto FreeBuffer;
     DmaBuffer->SubmissionEndOffset = 0;
     *OutDmaBuffer = DmaBuffer;
     return STATUS_SUCCESS;
+
+FreeBuffer:
+    if (DmaBuffer->PrivateData != NULL)
+        ExFreePoolWithTag(DmaBuffer->PrivateData, TAG_DXGK_SUBMITDMA);
+    DxgkRemapRelease(DmaBuffer->VirtualAddress);
+    MmFreeContiguousMemory(DmaBuffer->VirtualAddress);
+    ExFreePoolWithTag(DmaBuffer, TAG_DXGK_SUBMITDMA);
+    return Status;
 }
 
 NTSTATUS
@@ -3812,6 +3819,7 @@ DxgkpDestroyDmaBuffer(
     if (DmaBuffer->VirtualAddress != NULL &&
         DmaBuffer->BackingKind == DxgkDmaBackingContiguousMemory)
     {
+        DxgkRemapRelease(DmaBuffer->VirtualAddress);
         MmFreeContiguousMemory(DmaBuffer->VirtualAddress);
     }
     if (DmaBuffer->VirtualBacking != NULL)
@@ -4810,7 +4818,6 @@ DxgkWithdrawTrackedDmaBufferFence(
         DxgkReleaseSubmittedFenceIdentity(Adapter, Entry->NodeOrdinal, FenceId, Epoch);
 }
 
-/* Takes over the identity of the fence that the command is submitted again with. */
 VOID
 NTAPI
 DxgkRenewTrackedDmaBufferFence(
@@ -5740,6 +5747,7 @@ DxgkpEnsureGlobalInitialization(VOID)
 #endif
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
     ExInitializeFastMutex(&DxgkpPhysicalMemoryMutex);
+    DxgkRemapInitialize();
     InitializeListHead(&DxgkpPhysicalMemoryList);
 #endif
 
@@ -7117,7 +7125,7 @@ DxgkpSetPowerComponentFState(
 
     if (DXGK_CB(Adapter, DxgkDdiSetPowerComponentFState) == NULL)
         return STATUS_NOT_SUPPORTED;
-    if (!DxgkAcquireKmdCall(Adapter))
+    if (!VidSchAcquireKmdCallPastMonitorPower(Adapter))
         return STATUS_DEVICE_NOT_READY;
 
     DxgkpSharedPowerNotifyFState(Adapter, Component, FState, TRUE);
@@ -7266,6 +7274,7 @@ DxgkpPowerRuntimeComponentActiveCallback(
     if (Component >= Adapter->PowerComponentCount)
         return;
     InterlockedExchange(&Adapter->PowerComponents[Component].Active, TRUE);
+    KeSetEvent(&Adapter->PowerComponents[Component].ActiveEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID
@@ -7278,6 +7287,7 @@ DxgkpPowerRuntimeComponentIdleCallback(
 
     if (Component >= Adapter->PowerComponentCount)
         return;
+    KeClearEvent(&Adapter->PowerComponents[Component].ActiveEvent);
     InterlockedExchange(&Adapter->PowerComponents[Component].Active, FALSE);
     /* The idle condition is acknowledged immediately; PoFx then asks for the
      * F-state to enter.  Windows does exactly this in
@@ -7433,6 +7443,7 @@ DxgkpInitializePowerManagement(
         Components[Component].RequestedFState = DXGKP_POWER_FSTATE_NONE;
         Components[Component].LastFState = 0;
         Components[Component].Active = TRUE;
+        KeInitializeEvent(&Components[Component].ActiveEvent, NotificationEvent, TRUE);
 
         Status = DxgkpQueryPowerComponentInfo(Adapter, Component, Info);
         if (!NT_SUCCESS(Status))
@@ -7601,12 +7612,20 @@ DxgkpStartRuntimePowerManagement(
                                          NULL, 0, NULL, 0, NULL);
     }
 
-    /* TODO: reference the engine and memory components while work uses them; until then all but the shared ones
-     * keep one reference, which unregistering the device drops */
+    /* TODO: reference the monitor, memory refresh and D3 components while they are used; until then they keep one reference,
+     * which unregistering the device drops */
     for (Component = 0; Component < Adapter->PowerComponentCount; ++Component)
     {
-        if (Adapter->PowerComponents[Component].Info.ComponentMapping.ComponentType == DXGK_POWER_COMPONENT_SHARED)
-            continue;
+        switch (Adapter->PowerComponents[Component].Info.ComponentMapping.ComponentType)
+        {
+            case DXGK_POWER_COMPONENT_ENGINE:
+            case DXGK_POWER_COMPONENT_MEMORY:
+            case DXGK_POWER_COMPONENT_OTHER:
+            case DXGK_POWER_COMPONENT_SHARED:
+                continue;
+            default:
+                break;
+        }
         Retained++;
         PoFxActivateComponent(Adapter->PoFxHandle, Component, 0);
         Status = DxgkpSetPowerComponentFState(Adapter, Component, 0);
@@ -7623,6 +7642,7 @@ DxgkpStartRuntimePowerManagement(
                      Activated, Retained, FirstFailure);
 
     InterlockedExchange(&Adapter->PowerManagementStarted, 1);
+    DxgkStartNodePower(Adapter);
     PoFxStartDevicePowerManagement(Adapter->PoFxHandle);
     if (InterfaceVersion >= DXGKP_POWER_CONTROL_INTERFACE)
     {
@@ -7640,6 +7660,7 @@ DxgkpStopRuntimePowerManagement(
     PAGED_CODE();
 
     DxgkpSharedPowerShutdown(Adapter);
+    DxgkStopNodePower(Adapter);
 
     Handle = Adapter->PoFxHandle;
     if (Handle == NULL)
@@ -8432,7 +8453,10 @@ DxgkpReleaseFrameBufferSavePin(
     _Inout_ PDXGKRNL_ADAPTER Adapter)
 {
     if (Adapter->FrameBufferSaveAdl != NULL)
+    {
+        DxgkRemapRelease(Adapter->FrameBufferSaveAdl);
         ExFreePoolWithTag(Adapter->FrameBufferSaveAdl, TAG_DXGK_RESOURCES);
+    }
     if (Adapter->FrameBufferSaveMdl != NULL)
     {
         MmUnlockPages(Adapter->FrameBufferSaveMdl);
@@ -8560,7 +8584,16 @@ DxgkpPinFrameBufferForSave(
             for (Index = 1; Index < PageCount && Contiguous; Index++)
                 Contiguous = (MdlPages[Index] == MdlPages[0] + Index);
             NewAdl->PageCount = PageCount;
-            if (PreferContiguous && Contiguous)
+            if (Adapter->Remap != NULL)
+            {
+                Status = DxgkRemapPages(Adapter, NewAdl, MdlPages, 0, PageCount);
+                if (NT_SUCCESS(Status))
+                {
+                    NewAdl->Flags.Contiguous = 1;
+                    NewAdl->BasePageNumber = (DXGK_PAGE_NUMBER)(DxgkGetDeviceAddress(Adapter, NewAdl).QuadPart >> PAGE_SHIFT);
+                }
+            }
+            else if (PreferContiguous && Contiguous)
             {
                 NewAdl->Flags.Contiguous = 1;
                 NewAdl->BasePageNumber = MdlPages[0];
@@ -8573,8 +8606,15 @@ DxgkpPinFrameBufferForSave(
                     Pages[Index] = (DXGK_PAGE_NUMBER)MdlPages[Index];
                 NewAdl->Pages = Pages;
             }
-            Adapter->FrameBufferSaveAdl = NewAdl;
-            *Adl = NewAdl;
+            if (NT_SUCCESS(Status))
+            {
+                Adapter->FrameBufferSaveAdl = NewAdl;
+                *Adl = NewAdl;
+            }
+            else
+            {
+                ExFreePoolWithTag(NewAdl, TAG_DXGK_RESOURCES);
+            }
         }
     }
     if (!NT_SUCCESS(Status))
@@ -9210,7 +9250,6 @@ DxgkpHwQueueDdisPresent(
            DXGK_CB_FULL(Adapter, DxgkDdiSetSchedulingLogBuffer) != NULL;
 }
 
-/* What a starting driver may have; once it runs, what it has */
 BOOLEAN
 DxgkSchedulingFeatureOffered(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -10846,6 +10885,7 @@ DxgkpFreeDetachedAdls(
     {
         PLIST_ENTRY Link = RemoveHeadList(ReclaimList);
 
+        DxgkRemapRelease(CONTAINING_RECORD(Link, DXGKP_ADL_ENTRY, ListEntry));
         ExFreePoolWithTag(CONTAINING_RECORD(Link, DXGKP_ADL_ENTRY, ListEntry), TAG_DXGK_RESOURCES);
     }
 }
@@ -10977,6 +11017,7 @@ DxgkpFreePhysicalMemoryObject(
     while (!IsListEmpty(&Object->AdlList))
     {
         Link = RemoveHeadList(&Object->AdlList);
+        DxgkRemapRelease(CONTAINING_RECORD(Link, DXGKP_ADL_ENTRY, ListEntry));
         ExFreePoolWithTag(
             CONTAINING_RECORD(Link, DXGKP_ADL_ENTRY, ListEntry),
             TAG_DXGK_RESOURCES);
@@ -11668,7 +11709,9 @@ DxgkCbAllocateAdl(
     ULONG PageCount;
     ULONG Index;
     BOOLEAN IsContiguous = TRUE;
+    BOOLEAN Remapped;
     SIZE_T AllocationSize;
+    NTSTATUS Status;
 
     PAGED_CODE();
 
@@ -11710,8 +11753,7 @@ DxgkCbAllocateAdl(
     PageCount = (ULONG)(pArgs->Size >> PAGE_SHIFT);
     if (Object->Backing == DxgkpPhysicalBackingSection)
     {
-        NTSTATUS Status = DxgkpLockSectionPages(Object);
-
+        Status = DxgkpLockSectionPages(Object);
         if (!NT_SUCCESS(Status))
         {
             ExReleaseFastMutex(&DxgkpPhysicalMemoryMutex);
@@ -11740,7 +11782,9 @@ DxgkCbAllocateAdl(
     }
 
     AllocationSize = sizeof(*Entry);
-    if (!(IsContiguous &&
+    Remapped = AdapterObject->Adapter->Remap != NULL;
+    if (!Remapped &&
+        !(IsContiguous &&
           (pArgs->Flags.RequireContiguous ||
            pArgs->Flags.PreferContiguous)))
     {
@@ -11769,7 +11813,21 @@ DxgkCbAllocateAdl(
     Entry->AdapterMemoryObject = AdapterObject;
     Entry->SectionLocked = (Object->Backing == DxgkpPhysicalBackingSection);
     Entry->Adl.PageCount = PageCount;
-    if (IsContiguous &&
+    if (Remapped)
+    {
+        Status = DxgkRemapPages(AdapterObject->Adapter, Entry, MdlPages, (PFN_NUMBER)BasePage, PageCount);
+        if (!NT_SUCCESS(Status))
+        {
+            if (Entry->SectionLocked)
+                DxgkpUnlockSectionPages(Object);
+            ExReleaseFastMutex(&DxgkpPhysicalMemoryMutex);
+            ExFreePoolWithTag(Entry, TAG_DXGK_RESOURCES);
+            return Status;
+        }
+        Entry->Adl.Flags.Contiguous = 1;
+        Entry->Adl.BasePageNumber = (DXGK_PAGE_NUMBER)(DxgkGetDeviceAddress(AdapterObject->Adapter, Entry).QuadPart >> PAGE_SHIFT);
+    }
+    else if (IsContiguous &&
         (pArgs->Flags.RequireContiguous || pArgs->Flags.PreferContiguous))
     {
         Entry->Adl.Flags.Contiguous = 1;
@@ -11829,6 +11887,7 @@ DxgkCbFreeAdl(
                 &Entry->Adl == pArgs->pAdl)
             {
                 RemoveEntryList(Link);
+                DxgkRemapRelease(Entry);
                 if (Entry->SectionLocked)
                     DxgkpUnlockSectionPages(AdapterObject->PhysicalObject);
                 ExFreePoolWithTag(Entry, TAG_DXGK_RESOURCES);
@@ -14527,7 +14586,6 @@ DxgkpMessageIsrTrampoline(
                                         "DxgkpMessageIsrTrampoline");
 }
 
-/* What the display part of the driver can do; nothing for one that does not know the question */
 static VOID
 DxgkpQueryDisplayDriverCaps(
     _In_ PDXGKRNL_ADAPTER Adapter)
@@ -16216,12 +16274,16 @@ DxgkAdapterStart(
     Adapter->HwSchEnabled = FALSE;
     Adapter->HwFlipQueueEnabled = FALSE;
     ASSERT(Adapter->FlipLogs == NULL);
-    Status = Adapter->MiniportContext->InitData.s.DxgkDdiStartDevice(
-                 Adapter->MiniportDeviceContext,
-                 &StartInfo,
-                 &Interface,
-                 &Adapter->NumberOfVideoPresentSources,
-                 &Adapter->NumberOfChildren);
+    Status = DxgkRemapStart(Adapter);
+    if (NT_SUCCESS(Status))
+    {
+        Status = Adapter->MiniportContext->InitData.s.DxgkDdiStartDevice(
+                     Adapter->MiniportDeviceContext,
+                     &StartInfo,
+                     &Interface,
+                     &Adapter->NumberOfVideoPresentSources,
+                     &Adapter->NumberOfChildren);
+    }
     MiniportStartUs = DxgkpTraceElapsedUs(StepStart100ns);
     DXGKRNL_TRACE("DxgkAdapterStart: DxgkDdiStartDevice returned 0x%08lX after %I64u us\n",
                   Status,
@@ -16449,6 +16511,9 @@ DxgkAdapterStart(
                     /* The topology count is defined only for multi-engine miniports. */
                     Adapter->NodeCount = Caps->SchedulingCaps.MultiEngineAware ? Caps->GpuEngineTopology.NbAsymetricProcessingNodes : 1;
                     Adapter->HighestAcceptableAddress = Caps->HighestAcceptableAddress;
+                    if (Adapter->Remap != NULL)
+                        Adapter->HighestAcceptableAddress.QuadPart = -1;
+                    Adapter->MapsAperturePages = Caps->MemoryManagementCaps.MapAperture2Supported != 0;
                     DXGKRNL_TRACE("DxgkAdapterStart: driver caps: HighestAcceptableAddress=0x%I64x nodes=%lu scheduling=0x%08x\n",
                                 (ULONGLONG)Caps->HighestAcceptableAddress.QuadPart, Adapter->NodeCount, Caps->SchedulingCaps.Value);
                     GpuMmuDeclared = DxgkAdapterStartDeclaresGpuMmu(Caps->MemoryManagementCaps.Value);
@@ -18287,6 +18352,56 @@ DxgkpStartDeviceCompletion(
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+static
+ULONG
+DxgkpReadBusConfig(
+    _In_ PVOID Context,
+    _Out_writes_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Offset,
+    _In_ ULONG Length)
+{
+    PBUS_INTERFACE_STANDARD Bus = Context;
+
+    return Bus->GetBusData(Bus->Context, PCI_WHICHSPACE_CONFIG, Buffer, Offset, Length);
+}
+
+/* learn.microsoft.com, "System and driver support for Resizable BAR": from WDDM 2.0 on, a driver finds the BAR at its largest size.
+   Windows 11 keeps the size the firmware chose when the largest does not fit the bus, and never picks one in between. */
+static
+VOID
+DxgkpAskForWholeMemory(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _Inout_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack)
+{
+    PIO_RESOURCE_REQUIREMENTS_LIST Current, Enlarged;
+    LOADER_PARAMETER_FRAMEBUFFER Fb;
+    ULONGLONG BootWindow = 0;
+    PCI_REBAR_LIST Rebar;
+
+    PAGED_CODE();
+    if ((!NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Status != STATUS_NOT_SUPPORTED) || !Adapter->PciBusInterfaceValid ||
+        !DxgkCapsCoreInterfaceVersionAtLeast(Adapter->MiniportContext->InitData.s.Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_0))
+    {
+        return;
+    }
+    Current = (PIO_RESOURCE_REQUIREMENTS_LIST)Irp->IoStatus.Information;
+    if (Current == NULL)
+        Current = Stack->Parameters.FilterResourceRequirements.IoResourceRequirementList;
+    if (Current == NULL)
+        return;
+    PciRebarReadList(DxgkpReadBusConfig, &Adapter->PciBusInterface, &Rebar);
+    if (InbvHasValidGopFrameBuffer() && InbvGetGopFrameBufferInfo(&Fb) && Fb.FrameBufferBase.QuadPart > 0)
+        BootWindow = (ULONGLONG)Fb.FrameBufferBase.QuadPart;
+    Enlarged = DxgkRebarCoreEnlarge(Current, &Rebar, BootWindow);
+    if (Enlarged != NULL)
+    {
+        Irp->IoStatus.Information = (ULONG_PTR)Enlarged;
+        ExFreePool(Current);
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+}
+
 /*
  * DxgkpMiniportPnpDispatch
  *
@@ -18364,6 +18479,21 @@ DxgkpMiniportPnpDispatch(
 
     switch (Stack->MinorFunction)
     {
+        case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
+        {
+            KEVENT Event;
+
+            KeInitializeEvent(&Event, NotificationEvent, FALSE);
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            IoSetCompletionRoutine(Irp, DxgkpStartDeviceCompletion, &Event, TRUE, TRUE, TRUE);
+            if (IoCallDriver(Adapter->LowerDeviceObject, Irp) == STATUS_PENDING)
+                KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            DxgkpAskForWholeMemory(Adapter, Irp, Stack);
+            Status = Irp->IoStatus.Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
+        }
+
         case IRP_MN_START_DEVICE:
         {
             IrpStart100ns = DxgkpTraceNow100ns();
@@ -19121,6 +19251,7 @@ DxgkpMiniportPowerDispatch(
             BOOLEAN InterruptCallbacksBlocked = InterruptAdmissionBlocked;
             BOOLEAN LowerPowerIrpStarted = FALSE;
             BOOLEAN SchedulerSuspended;
+            ULONG HeldNodes;
 
             InterlockedExchange(&Adapter->SubmitDmaStopping, 1);
             DxgkPresentBeginStop(Adapter);
@@ -19140,6 +19271,7 @@ DxgkpMiniportPowerDispatch(
                 KeWaitForSingleObject(&Adapter->PresentQueueCallsDrainedEvent, Executive, KernelMode, FALSE, NULL);
             DxgkPresentCancelAllStopped(Adapter);
 
+            HeldNodes = DxgkHoldAllNodePower(Adapter);
             SchedulerStatus = VidSchSuspendScheduler(Adapter);
             SchedulerSuspended = NT_SUCCESS(SchedulerStatus) && Adapter->VidSchContext != NULL && CurrentState == PowerDeviceD0;
             if (!NT_SUCCESS(SchedulerStatus) && SchedulerStatus != STATUS_NOT_SUPPORTED)
@@ -19196,6 +19328,7 @@ DxgkpMiniportPowerDispatch(
             Adapter->DevicePowerState = NewState;
             Status = LowerStatus;
             DxgkEndKmdExclusive(Adapter, FALSE);
+            DxgkReleaseHeldNodePower(Adapter, HeldNodes);
             goto CompletePowerIrp;
 
 RollbackPowerDown:
@@ -19217,6 +19350,7 @@ RollbackPowerDown:
             DxgkPresentResume(Adapter);
             DxgkpStartTdrWatchdog(Adapter);
             DxgkEndKmdExclusive(Adapter, TRUE);
+            DxgkReleaseHeldNodePower(Adapter, HeldNodes);
             if (!LowerPowerIrpStarted)
                 PoStartNextPowerIrp(Irp);
             goto CompletePowerIrp;
@@ -19228,6 +19362,7 @@ RetainPowerDownAdmission:
                 InterruptCallbacksBlocked = TRUE;
             }
             DxgkEndKmdExclusive(Adapter, FALSE);
+            DxgkReleaseHeldNodePower(Adapter, HeldNodes);
             if (!LowerPowerIrpStarted)
                 PoStartNextPowerIrp(Irp);
             goto CompletePowerIrp;
@@ -19258,6 +19393,7 @@ FailPowerDown:
             }
             InterlockedExchange(&Adapter->DeviceFailed, 1);
             DxgkEndKmdExclusive(Adapter, FALSE);
+            DxgkReleaseHeldNodePower(Adapter, HeldNodes);
             IoInvalidateDeviceState(Adapter->PhysicalDeviceObject);
             DxgkReleaseLevel3Transition(Adapter);
             Level3TransitionHeld = FALSE;
@@ -19573,6 +19709,7 @@ DxgkpAddDeviceRegistered(
     KeInitializeSpinLock(&Adapter->DmaBufferCacheLock);
     KeInitializeSpinLock(&Adapter->TdrHistoryLock);
     KeInitializeSpinLock(&Adapter->SharedPowerLock);
+    DxgkInitializeNodePower(Adapter);
     InitializeListHead(&Adapter->SharedPowerRegistrations);
     KeInitializeMutex(&Adapter->AdapterMutex, 0);
     KeInitializeMutex(&Adapter->StablePowerMutex, 0);

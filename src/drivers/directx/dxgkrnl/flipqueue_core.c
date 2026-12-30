@@ -24,7 +24,6 @@ DxgkFlipQueueCoreTarget(
     return LastShown + Held - Period / 2;
 }
 
-/* Reads what the driver logged since the last time. Returns FALSE for an index outside the log. */
 BOOLEAN
 DxgkFlipQueueCoreRead(
     _Inout_ PDXGK_FLIP_LOG Log,
